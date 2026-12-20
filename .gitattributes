@@ -1,0 +1,6 @@
+* text eol=lf
+*.patch -text -whitespace
+# Preserve notice text verbatim, including original spacing.
+configuration/dxwrapper-LICENSE.txt -text -whitespace
+renderer/LICENSE-MIT -text -whitespace
+renderer/ThirdPartyLicenses.txt -text -whitespace

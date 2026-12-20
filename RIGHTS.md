@@ -1,0 +1,16 @@
+# Rights and acknowledgements
+
+Black & White was created by Lionhead Studios. This is an unofficial community remaster. The game, its names and its original content belong to their respective rights holders. A copy of the game is required to play.
+
+This snapshot includes no blanket licence for original remaster contributions. The project owner has yet to specify reuse terms for that work. Contact the maintainer before redistributing it or incorporating it into another project. Existing third-party notices remain attached to their respective components.
+
+| Component | Attribution and terms |
+| --- | --- |
+| Modified DXVK-Remix source and shaders | NVIDIA and the DXVK contributors. Changes are carried as an explicitly modified patch. See [NVIDIA MIT terms](renderer/LICENSE-MIT), [DXVK zlib/libpng notice](renderer/LICENSE) and [upstream third-party notices](renderer/ThirdPartyLicenses.txt). |
+| xxHash | Yann Collet. The [source header](render-bridge/src/render-bridge/asi-build-v1/xxhash.h) retains its licence notice. |
+| dxwrapper configuration | See the [dxwrapper notices](configuration/dxwrapper-LICENSE.txt). The wrapper binaries are separate dependencies. |
+| Weather data | The optional launcher service obtains place and forecast data from [Open-Meteo](https://open-meteo.com/). It can also use [ipwho.is](https://ipwho.is/) and [GeoJS](https://get.geojs.io/) for approximate location. No service data is bundled. |
+
+Thanks to the Black & White community, the developers of RTX Remix, DXVK and dxwrapper, and the artists and testers who helped shape the remaster. ChatGPT, Claude and Gemini assisted with development and review.
+
+The directory names and identifiers in the code describe integration points. They do not grant access to separate game files, third-party SDKs, texture scans or replacement art. Check the terms of each dependency and each asset you supply separately.
