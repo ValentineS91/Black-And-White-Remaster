@@ -6,6 +6,8 @@ Black & White was created by Lionhead Studios. This is an unofficial community r
 
 That permission applies to the remaster's original work in this repository. It grants nothing over Black & White itself, which belongs to its rights holders, or over third-party components. Those keep their own terms, so keep their notices with any fork.
 
+**Third-party licences.** [THIRD-PARTY-NOTICES.txt](licenses/THIRD-PARTY-NOTICES.txt) has the credits and the full text of every licence that ships with the playable mod: RTX Remix and DXVK, the NVIDIA and Intel SDKs, the runtime and graphics libraries, and the fonts. The [folder](licenses/) also holds each one as a file of its own. Most of those components are only in the mod, not in this repository.
+
 | Component | Attribution and terms |
 | --- | --- |
 | Modified DXVK-Remix source and shaders | NVIDIA and the DXVK contributors. Changes are carried as an explicitly modified patch. See [NVIDIA MIT terms](renderer/LICENSE-MIT), [DXVK zlib/libpng notice](renderer/LICENSE) and [upstream third-party notices](renderer/ThirdPartyLicenses.txt). |

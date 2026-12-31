@@ -10,7 +10,7 @@ Black & White RTX brings ray-traced lighting, material replacement and modern di
 
 This main project is unlikely to be maintained. Please don't expect fixes, updates or answers to issues and pull requests here. If you want to take it further, a fork is the best place to do it.
 
-The permission covers the remaster's own work in this repository. It cannot cover the original game or other people's components, which keep their own terms: see [rights and acknowledgements](RIGHTS.md).
+The permission covers the remaster's own work in this repository. It cannot cover the original game or other people's components, which keep their own terms: see [rights and acknowledgements](RIGHTS.md) and the [third-party licences](licenses/THIRD-PARTY-NOTICES.txt).
 
 ## Start here
 

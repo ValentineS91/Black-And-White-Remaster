@@ -8,7 +8,8 @@ import stat
 
 
 ROOT = Path(__file__).resolve().parent
-DIRECTORIES = {"authoring", "configuration", "installer", "launcher", "render-bridge", "renderer"}
+DIRECTORIES = {"authoring", "configuration", "installer", "launcher", "licenses", "render-bridge",
+               "renderer"}
 ROOT_FILES = {".gitattributes", ".gitignore", "README.md", "RIGHTS.md", "check_source.py"}
 TEXT = {".md", ".py", ".ps1", ".cs", ".cpp", ".h", ".inc", ".rc", ".def", ".manifest"}
 NOTICES = {"configuration/dxwrapper-LICENSE.txt", "renderer/LICENSE", "renderer/LICENSE-MIT",
@@ -44,6 +45,7 @@ def check_file(path, retail):
         permitted = name in ROOT_FILES
     else:
         permitted = (path.suffix in TEXT or name in NOTICES or name == PATCH or
+                     (name.startswith("licenses/") and path.suffix == ".txt") or
                      (name.startswith("configuration/") and path.suffix in {".ini", ".conf"}))
     if not permitted or GENERATED.fullmatch(path.name):
         raise ValueError(f"Unexpected source path: {name}")
