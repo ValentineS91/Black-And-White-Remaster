@@ -1867,6 +1867,7 @@ static bool DrawEyes(IDirect3DDevice7* device, D3DPRIMITIVETYPE type, DWORD fvf,
     }
     // The model-to-(scaled)view matrix: [0xEA9EA0], or for a skinned submesh its one bone x camera.
     float m[12];
+    float eyeCameraT[3] = {};   // SkinnedCheck.h: set when a bone in world space is multiplied by the camera
     const bool skinnedPart = (p.submeshFlags & 1u) != 0;
     if (skinnedPart) {
         DWORD groupCount = 0, groupAddress = 0, bones = 0;
@@ -1887,6 +1888,7 @@ static bool DrawEyes(IDirect3DDevice7* device, D3DPRIMITIVETYPE type, DWORD fvf,
         for (int row = 0; row < 4; ++row)
             for (int j = 0; j < 3; ++j)
                 m[row * 3 + j] = b[row * 3] * c[j] + b[row * 3 + 1] * c[3 + j] + b[row * 3 + 2] * c[6 + j] + (row == 3 ? c[9 + j] : 0.f);
+        memcpy(eyeCameraT, c + 9, sizeof(eyeCameraT));
     } else if (!SafeCopy(m, reinterpret_cast<const void*>(static_cast<uintptr_t>(p.matrixAddress)), sizeof(m))) return RefuseEye("eyes-unreadable");
     for (float v : m) if (!std::isfinite(v)) return RefuseEye("eyes-matrix");
     const CpuCamera cpu = CpuCamera::Read();
@@ -1901,7 +1903,8 @@ static bool DrawEyes(IDirect3DDevice7* device, D3DPRIMITIVETYPE type, DWORD fvf,
         for (int j = 0; j < 3; ++j) o[j] = q[0] * m[j] + q[1] * m[3 + j] + q[2] * m[6 + j] + m[9 + j];
         if (!(o[2] > 0)) return RefuseEye("eyes-mismatch");
         const float sx = (o[0] / o[2] + 1) * cpu.halfW, sy = cpu.halfH - cpu.halfH * o[1] / o[2];
-        if (std::abs(sx - seen[0]) > .05f || std::abs(sy - seen[1]) > .05f) return RefuseEye("eyes-mismatch");
+        if (std::abs(sx - seen[0]) > skinned_check::Limit(.05f, eyeCameraT, o[2], cpu.halfW) ||
+            std::abs(sy - seen[1]) > skinned_check::Limit(.05f, eyeCameraT, o[2], cpu.halfH)) return RefuseEye("eyes-mismatch");
         ++checked;
     }
     // A room primitive with no unclipped vertex on screen (a wall seen from inside, all its corners off screen) is still taken
@@ -2707,7 +2710,9 @@ static bool Draw(int kind, IDirect3DDevice7* device, D3DPRIMITIVETYPE type, DWOR
             const float* o = skinnedView.data() + size_t(i) * 3;
             if (!(o[2] > 0)) return Refuse("objects-skin-mismatch");
             const float sx = (o[0] / o[2] + 1) * cpu.halfW, sy = cpu.halfH - cpu.halfH * o[1] / o[2];
-            if (std::abs(sx - seen.x) > .05f || std::abs(sy - seen.y) > .05f) return Refuse("objects-skin-mismatch");
+            // SkinnedCheck.h: handCamera is zero unless the bones come in world space (kind 3).
+            if (std::abs(sx - seen.x) > skinned_check::Limit(.05f, handCamera + 9, o[2], cpu.halfW) ||
+                std::abs(sy - seen.y) > skinned_check::Limit(.05f, handCamera + 9, o[2], cpu.halfH)) return Refuse("objects-skin-mismatch");
             ++checked;
         }
         if (tlUv && checked < 3) return Refuse("objects-not-this-primitive");

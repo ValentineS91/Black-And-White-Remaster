@@ -6,7 +6,8 @@ import tempfile
 
 
 HERE = Path(__file__).resolve().parent
-CHECKS = ("creature_blend", "skinned_blend_table", "distant_trees", "iris_pair", "signature")
+CHECKS = ("creature_blend", "skinned_blend_table", "skinned_check", "distant_trees", "distant_forests",
+          "iris_pair", "signature")
 
 
 def main():
@@ -18,7 +19,7 @@ def main():
             source = HERE / f"tools/tests/test_{check}.cpp"
             exe = Path(temp) / f"{check}.exe"
             subprocess.run([compiler, "/nologo", "/O2", "/Oy-", "/W4", "/WX", "/MT", "/std:c++17",
-                            "/EHsc", "/DWIN32_LEAN_AND_MEAN", "/DNOMINMAX", "/Fe:" + str(exe), source],
+                            "/EHsc", "/DWIN32_LEAN_AND_MEAN", "/DNOMINMAX", "/Fe:" + str(exe), source, "dxguid.lib"],
                            cwd=temp, check=True)
             subprocess.run([exe], cwd=temp, check=True, timeout=60)
             print(f"PASS {check}", flush=True)

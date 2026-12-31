@@ -10265,10 +10265,22 @@ index 7ff3a6b548205195ca8a77559e138d0afad8aec5..e1a8f7378ddbe7d9e35842dacec8bc30
      bool m_resetState = true;
      bool m_isCurveChanged = true;
 diff --git a/src/dxvk/rtx_render/rtx_camera.cpp b/src/dxvk/rtx_render/rtx_camera.cpp
-index fb41102d6658b76f84e55eb6b5e96110979b4d37..099d1bf158dcb15294840be37415c98ec1895c7b 100644
+index fb41102d6658b76f84e55eb6b5e96110979b4d37..6a0f2749dcc23c6d508003fdebb8220f80a07c91 100644
 --- a/src/dxvk/rtx_render/rtx_camera.cpp
 +++ b/src/dxvk/rtx_render/rtx_camera.cpp
-@@ -629,6 +629,8 @@ namespace dxvk
+@@ -104,7 +104,10 @@ namespace dxvk
+   }
+ 
+   bool RtCamera::isCameraCut() const {
+-    return lengthSqr(getViewToWorld()[3] - getPreviousViewToWorld()[3]) > RtxOptions::getUniqueObjectDistanceSqr();
++    // Black & White (rtx.bwCameraCutDistance): a cut distance of its own, apart from the object matching's.
++    const float cutDistance = RtxOptions::bwCameraCutDistance();
++    const float cutDistanceSqr = cutDistance > 0.f ? cutDistance * cutDistance : RtxOptions::getUniqueObjectDistanceSqr();
++    return lengthSqr(getViewToWorld()[3] - getPreviousViewToWorld()[3]) > cutDistanceSqr;
+   }
+ 
+   bool RtCamera::isFreeCameraEnabled() {
+@@ -629,6 +632,8 @@ namespace dxvk
      m_context.farPlane = farPlane;
      m_context.isLHS = isLHS;
      m_context.flags = flags;
@@ -10448,7 +10460,7 @@ index dc3d7369a41683ec50495024490d48e42604102b..45fd7f61b97d0e2a7019fdbf39e74ecc
      RTX_OPTION("rtx", float, fogColorScale, 0.25f, "");
      RTX_OPTION("rtx", float, maxFogDistance, 65504.f, "");
 diff --git a/src/dxvk/rtx_render/rtx_context.cpp b/src/dxvk/rtx_render/rtx_context.cpp
-index 430891d562b102501564e4ec44f319773ff68b8d..3cc0900edb6050d25dfc02f390444d6d61a0c4a8 100644
+index 430891d562b102501564e4ec44f319773ff68b8d..8c0f7ed6f4ec43e2d69e8c784c56aa13dd21615a 100644
 --- a/src/dxvk/rtx_render/rtx_context.cpp
 +++ b/src/dxvk/rtx_render/rtx_context.cpp
 @@ -19,21 +19,36 @@
@@ -13000,15 +13012,15 @@ index 430891d562b102501564e4ec44f319773ff68b8d..3cc0900edb6050d25dfc02f390444d6d
 +    constants.bwTerrainRockFieldKeepStone = std::clamp(RtxOptions::bwTerrainRockFieldKeepStone(), 0.f, 1.f);
 +    constants.bwTerrainRockFieldCut = std::clamp(RtxOptions::bwTerrainRockFieldCut(), 0.f, .95f);
 +    constants.bwTerrainRockFieldParallaxStone = std::clamp(RtxOptions::bwTerrainRockFieldParallaxStone(), 0.f, 1.f);
-+    constants.bwTerrainRockFieldPad0 = 0.f;
++    constants.bwReflectionMissClear = static_cast<float>(RtxOptions::bwReflectionMissClear());
 +    constants.bwSeaUnresolvedFresnel = std::max(RtxOptions::bwSeaUnresolvedFresnel(), 0.f);
 +    constants.bwSeaUnresolvedSkyBlur = std::max(RtxOptions::bwSeaUnresolvedSkyBlur(), 0.f);
 +    constants.bwSeaSwellSpread = std::max(RtxOptions::bwSeaSwellSpread(), 0.f);
 +    constants.bwSeaSwellRatio = std::clamp(RtxOptions::bwSeaSwellRatio(), .3f, .99f);
 +    constants.bwSeaSwellGroups = std::clamp(RtxOptions::bwSeaSwellGroups(), 0.f, 1.f);
 +    constants.bwTerrainPaintChroma = std::clamp(RtxOptions::bwTerrainPaintChroma(), 0.f, 1.f);
-+    constants.bwSeaUnresolvedPad1 = 0.f;
-+    constants.bwSeaUnresolvedPad2 = 0.f;
++    constants.bwSeaFarWander = std::max(RtxOptions::bwSeaFarWander(), 0.f);
++    constants.bwSeaFarWanderReach = std::max(RtxOptions::bwSeaFarWanderReach(), 1.f);
 +    constants.bwTerrainGrazingCrisp = std::clamp(RtxOptions::bwTerrainGrazingCrisp(), 0.f, 1.f);
 +    constants.bwTerrainShoreCutDepth = RtxOptions::bwTerrainShoreCutDepth();
 +    {
@@ -16097,10 +16109,10 @@ index cc944ab7c8f5f92b4051bb31ba993d82d38d4c61..dafff3b0fdd46f63d5bc2d1ee780af8e
      //  and if the user has specified a custom DLSS override, we should respect that.
      if (dlssPreset() != DlssPreset::Custom) {
 diff --git a/src/dxvk/rtx_render/rtx_options.h b/src/dxvk/rtx_render/rtx_options.h
-index 749551c3d3ff53585fa697623022f275f19b051b..c63d5a88c4a9e202326e685df8348b18cfd235dd 100644
+index 749551c3d3ff53585fa697623022f275f19b051b..548e896a5220024860bcddb987cf1930f4b883f2 100644
 --- a/src/dxvk/rtx_render/rtx_options.h
 +++ b/src/dxvk/rtx_render/rtx_options.h
-@@ -516,6 +516,703 @@ namespace dxvk {
+@@ -516,6 +516,708 @@ namespace dxvk {
      RTX_OPTION("rtx", bool, enableDirectLighting, true, "Enables direct lighting (lighting directly from lights on to a surface) on surfaces when set to true, otherwise disables it.");
      RTX_OPTION("rtx", bool, enableSecondaryBounces, true, "Enables indirect lighting (lighting from diffuse/specular bounces to one or more other surfaces) on surfaces when set to true, otherwise disables it.");
        
@@ -16340,6 +16352,7 @@ index 749551c3d3ff53585fa697623022f275f19b051b..c63d5a88c4a9e202326e685df8348b18
 +    RTX_OPTION("rtx", float, bwTerrainParallaxMaxOffset, 1.f, "Black & White terrain: longest lookup shift (world units) the parallax may make.");
 +    RTX_OPTION("rtx", float, bwTerrainRockParallax, 0.f, "Black & White terrain (Pass D experimental, default off): depth (world units) of primary-ray rock-only parallax using exact rock projections and macro blend (0 = off).");
 +    RTX_OPTION("rtx", float, bwRigidObjectDistance, 0.f, "Black & White: max Level-2 spatial reassociation radius (world units) for rigid non-skinned draws (swaying trees, props), preventing neighboring trees from stealing ReplacementInstances during camera sweeps. 0 = off: use rtx.uniqueObjectDistance as before the option existed (default). The remaster sets 0.75 in rtx.conf.");
++    RTX_OPTION("rtx", float, bwCameraCutDistance, 0.f, "Black & White: camera movement in one frame (world units) that counts as a camera cut (history dropped, scene cleared). 0 = rtx.uniqueObjectDistance decides, as before; that one also limits object matching, where it has to be small, and a small value turns every frame of a fast zoom into a cut.");
 +    RTX_OPTION("rtx", float, bwTerrainShoreTintBlur, 0.f, "Black & White terrain: extra blur radius (page texels) of the game page's tint on low ground near the sea, where the page is a coarse grid of pale squares; 0 = off (old).");
 +    RTX_OPTION("rtx", float, bwTerrainShoreTintTop, 4.f, "Black & White terrain: height above the sea up to which bwTerrainShoreTintBlur applies in full; it fades out over the next 3 units.");
 +    RTX_OPTION("rtx", float, bwTerrainSeabedAbsorb, 0.f, "Black & White terrain: > 0 = ground under the sea keeps its own colour seen through the water, absorbed per channel with depth (exp(-k * depth * bwTerrainSeabedAbsorbRGB)) toward the deep water colour (bwTerrainSeabedDeep), replacing the shallow tint; 0 = the old tint.");
@@ -16416,6 +16429,9 @@ index 749551c3d3ff53585fa697623022f275f19b051b..c63d5a88c4a9e202326e685df8348b18
 +    RTX_OPTION("rtx", float, bwSeaSwellSpread, .3f, "Black & White sea (bwSeaWaveModel 2): direction spread (radians, triangular) of the 6 long swell trains. Narrow spreads beat into long wave groups that read as wedges in the mid distance. .3 = old.");
 +    RTX_OPTION("rtx", float, bwSeaSwellRatio, .87f, "Black & White sea (bwSeaWaveModel 2): wavelength ratio between successive swell trains (lower = further apart, fewer coherent beats). .87 = old.");
 +    RTX_OPTION("rtx", float, bwSeaSwellGroups, 0.f, "Black & White sea (bwSeaWaveModel 2): 0..1, each swell train's amplitude varies slowly and independently over a few of its wavelengths, so the trains do not line up into long groups (wedges). 0 = off (old).");
++    RTX_OPTION("rtx", uint32_t, bwReflectionMissClear, 0u, "Black & White: what a pixel of water (or glass) keeps of an earlier frame when its reflection now sees only sky. 0 = old: the colour and shine of the land it reflected before are cleared only if the pixel was picked for lighting this frame (about one in four), and the leftovers, multiplied by leftover light, show as pale square dots along moving reflections of the shore. 1 = always cleared. 2 = also no shine at all from such a pixel (the clearing alone leaves the grazing-angle part).");
++    RTX_OPTION("rtx", float, bwSeaFarWander, 0.f, "Black & White sea (bwSeaWaveModel 2): > 0 = far out, each swell and wind-sea train's phase wanders by up to about half this many wavelengths and its height varies, over a few wavelengths along and across its crests and moving at its group speed, so crests bend and end instead of running straight to the horizon and crossing in a lattice. Water nearer than bwSeaFarWanderReach is unchanged. 0 = off (old).");
++    RTX_OPTION("rtx", float, bwSeaFarWanderReach, 1500.f, "Black & White sea (bwSeaFarWander): starts where the distance to the water divided by the sine of the view's elevation above it passes this (world units), full at twice it. About 1500 at the far shore of a lagoon seen from its beach. Does not depend on the render resolution.");
 +    RTX_OPTION("rtx", float, bwSeaChannelDeepen, 0.f, "Black & White sea: > 0 = deepens water absorption and abyss ramp in steep-walled narrow shore channels (e.g. Land 3) without altering gentle flat beaches (Land 1). 0 = off (old).");
 +    RTX_OPTION("rtx", float, bwSkyLightSaturationDusk, -1.f,"Black & White: bwSkyLightSaturation at full dusk/dawn (the bridge's sky blend 1; blended by it toward day and night). Negative = as by day.");
 +    RTX_OPTION("rtx", float, bwTerrainSeabedBounceSaturation, 1.f, "Black & White terrain: saturation of the ground under the sea as indirect rays see it (the light it bounces onto shores and cliffs). The water colour painted into that ground (bwTerrainSeabedAbsorb/Tint, standing in for the water's own scattering) is an albedo, so the sunlit seabed lit faces above the sea turquoise. 1 = as the camera sees it (old); the camera's view of the seabed is unchanged either way.");
@@ -16504,6 +16520,7 @@ index 749551c3d3ff53585fa697623022f275f19b051b..c63d5a88c4a9e202326e685df8348b18
 +                    "Black & White Lite-RT: Temple Interior ambient fill multiplier applied to live bwInteriorSky colour.",
 +                    args.flags = RtxOptionFlags::UserSetting);
 +    RTX_OPTION("rtx", bool, bwRefreshBlendedColours, false, "Black & White: blended draws with vertex colours (at most 1024 vertices) re-copy their vertex data every frame even when their positions are unchanged, so colour and alpha the game changes over time reach the ray tracer (the statue's hand-stand glows, dimmed by the game at night, kept the alpha they were first seen with). false = colours of an unchanged mesh stay as first copied (old).");
++    RTX_OPTION("rtx", bool, bwRefreshChangedMapping, false, "Black & White: a mesh drawn again with the same shape but other texture coordinates copies its vertex data again. The copy was made when the mesh was first seen and only a changed shape renewed it, while the new coordinates' hash was stored as if they had been copied: a ground block that moved from the shared landscape texture to a page of its own kept the shared texture's coordinates and showed the wrong part of its page (solid black where that part of the page is empty, Land 3). False = the first coordinates (old).");
 +    RTX_OPTION("rtx", bool, bwSplitSharedColours, false, "Black & White: a blended draw with vertex colours (at most 1024 vertices) whose geometry matches a draw already made this frame (same positions, indices, texture coordinates and material) shares that draw's ray-tracing geometry, vertex colours included, so it showed the first draw's colours (the town-centre column showed the brightness of an off-screen pulsing column of the same shape drawn just before it). With this on such a draw keeps its own geometry when its colours differ. Pair with rtx.bwRefreshBlendedColours. false = shared (old).");
 +    RTX_OPTION("rtx", float, bwFigureLight, 0.f, "Black & White: surfaces the bridge marks with texture factor 0xFFFEFBnn (living things at night, render-bridge.ini [objects] figure_light; nn = the game's own vertex lighting of the figure x the night fraction) glow with their own texture x nn / 32 x this, as the game lit its characters at night with their own brighter light. 0 = the mark is ignored (old).");
 +    RTX_OPTION("rtx", float, bwMarkedSpecular, 1.f, "Black & White: specular reflection (base reflectivity) of surfaces the bridge marks with texture factor 0xFFFEFDF8 (render-bridge.ini [interior] figure_matte: the temple advisors), x this. The 2001 advisors were lit diffuse only; the legacy material's specular under a light beside the camera adds about the same to every face, more than the dark evil advisor's own diffuse, so he came out ~1.7x too bright. 1 = as any surface (old), 0 = none.");
@@ -16804,7 +16821,7 @@ index 749551c3d3ff53585fa697623022f275f19b051b..c63d5a88c4a9e202326e685df8348b18
      // Needs to be > 0
      RTX_OPTION_ARGS("rtx", float, uniqueObjectDistance, 300.f, "The distance (in game units) that an object can move in a single frame before it is no longer considered the same object.\n"
                      "If this is too low, fast moving objects may flicker and have bad lighting.  If it's too high, repeated objects may flicker.\n"
-@@ -1189,6 +1886,7 @@ namespace dxvk {
+@@ -1189,6 +1891,7 @@ namespace dxvk {
      RTX_OPTION("rtx", float, skyBrightness, 1.f, "");
      RTX_OPTION("rtx", bool, skyForceHDR, false, "By default sky will be rasterized in the color format used by the game. Set the checkbox to force sky to be rasterized in HDR intermediate format. This may be important when sky textures replaced with HDR textures.");
      RTX_OPTION("rtx", uint32_t, skyProbeSide, 1024, "Resolution of the skybox for indirect illumination (rough reflections, global illumination etc).");
@@ -17148,7 +17165,7 @@ index dd29e49f96733fc38fb03894344d58f9243d6bc2..9d45c3ef9133e34e5b5f947a852cd2a7
      DxvkBufferCreateInfo bufferInfo;
      bufferInfo.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 diff --git a/src/dxvk/rtx_render/rtx_scene_manager.cpp b/src/dxvk/rtx_render/rtx_scene_manager.cpp
-index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e857c05d2 100644
+index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..3a1dd7e60d4c6ec5a863446f7af3d3afc0005fc7 100644
 --- a/src/dxvk/rtx_render/rtx_scene_manager.cpp
 +++ b/src/dxvk/rtx_render/rtx_scene_manager.cpp
 @@ -19,11 +19,23 @@
@@ -17247,7 +17264,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
  
      auto& textureManager = m_device->getCommon()->getTextureManager();
  
-@@ -333,6 +381,15 @@ namespace dxvk {
+@@ -333,6 +381,22 @@ namespace dxvk {
          } else {
            result = ObjectCacheState::kUpdateBVH;
          }
@@ -17260,10 +17277,17 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
 +            input.vertexCount <= 1024u) {
 +          result = ObjectCacheState::kUpdateBVH;
 +        }
++        // Black & White (rtx.bwRefreshChangedMapping): the same shape with other texture coordinates; 'output.hashes'
++        // below takes the new hash, so without a copy the old coordinates would stay for good.
++        if (result == ObjectCacheState::kUpdateInstance && RtxOptions::bwRefreshChangedMapping() &&
++            input.texcoordBuffer.defined() &&
++            input.hashes[HashComponents::VertexTexcoord] != inOutGeometry.hashes[HashComponents::VertexTexcoord]) {
++          result = ObjectCacheState::kUpdateBVH;
++        }
        }
      }
  
-@@ -365,9 +422,8 @@ namespace dxvk {
+@@ -365,9 +429,8 @@ namespace dxvk {
      // Assume we won't need this, and update the value if required
      output.previousPositionBuffer = RaytraceBuffer();
  
@@ -17275,7 +17299,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
      const bool forceNormals = needsSmoothNormals && !input.normalBuffer.defined();
  
      // When smooth normals state changes (added or removed), promote to kUpdateBVH so the vertex
-@@ -490,7 +546,12 @@ namespace dxvk {
+@@ -490,7 +553,12 @@ namespace dxvk {
  
      manageTextureVram();
  
@@ -17289,7 +17313,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
        clear(ctx, true);
        m_enqueueDelayedClear = false;
      }
-@@ -555,7 +616,23 @@ namespace dxvk {
+@@ -555,7 +623,23 @@ namespace dxvk {
    std::unordered_set<XXH64_hash_t> uniqueHashes;
  
  
@@ -17313,7 +17337,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
      ScopedCpuProfileZone();
      if (m_bufferCache.getTotalCount() >= kBufferCacheLimit && m_bufferCache.getActiveCount() >= kBufferCacheLimit) {
        ONCE(Logger::info("[RTX-Compatibility-Info] This application is pushing more unique buffers than is currently supported - some objects may not raytrace."));
-@@ -568,7 +645,9 @@ namespace dxvk {
+@@ -568,7 +652,9 @@ namespace dxvk {
          // Only do anything if we haven't seen this fog before.
          m_fogStates[fogHash] = input.getFogState();
  
@@ -17324,7 +17348,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
          if (pFogReplacement) {
            // Track this replacement material hash for hash checking
            trackReplacementMaterialHash(fogHash);
-@@ -622,9 +701,12 @@ namespace dxvk {
+@@ -622,9 +708,12 @@ namespace dxvk {
        }
      }
  
@@ -17338,7 +17362,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
  
      if (pReplacements != nullptr) {
        drawReplacements(ctx, &input, pReplacements, renderMaterialData, replacementInstance);
-@@ -673,13 +755,110 @@ namespace dxvk {
+@@ -673,13 +762,110 @@ namespace dxvk {
        return *overrideMaterialData;
      } 
  
@@ -17450,7 +17474,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
        return renderMaterialData;
      }
  
-@@ -705,7 +884,10 @@ namespace dxvk {
+@@ -705,7 +891,10 @@ namespace dxvk {
      }
  
      // Standard legacy material conversion
@@ -17462,7 +17486,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
    }
  
    void SceneManager::createEffectLight(Rc<DxvkContext> ctx, const DrawCallState& input, const RtInstance* instance) {
-@@ -804,6 +986,36 @@ namespace dxvk {
+@@ -804,6 +993,36 @@ namespace dxvk {
          transforms.objectToWorld = transforms.objectToWorld * replacement.replacementToObject;
          transforms.objectToView = transforms.objectToView * replacement.replacementToObject;
  
@@ -17499,7 +17523,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
          if (replacement.instancesToObject && !replacement.instancesToObject->empty()) {
            transforms.instancesToObject = replacement.instancesToObject;
          } else {
-@@ -818,6 +1030,7 @@ namespace dxvk {
+@@ -818,6 +1037,7 @@ namespace dxvk {
          newDrawCallState.geometryData = replacement.geometry->data; // Note: Geometry Data replaced
          newDrawCallState.transformData = transforms;
          newDrawCallState.categories = replacement.categories.applyCategoryFlags(newDrawCallState.categories);
@@ -17507,7 +17531,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
  
          // Note: Material Data replaced if a replacement is specified in the Mesh Replacement
          if (replacement.materialData != nullptr) {
-@@ -966,10 +1179,32 @@ namespace dxvk {
+@@ -966,10 +1186,32 @@ namespace dxvk {
      const uint32_t surfaceMatIdx = instance.surface.surfaceMaterialIndex;
      if (surfaceMatIdx < m_surfaceMaterialCache.getTotalCount()) {
        auto& textureManager = m_device->getCommon()->getTextureManager();
@@ -17544,7 +17568,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
      }
    }
  
-@@ -1029,7 +1264,31 @@ namespace dxvk {
+@@ -1029,7 +1271,31 @@ namespace dxvk {
      const RtSurfaceMaterial& surfaceMaterial = createSurfaceMaterial(material, drawCall);
  
      if(isFirstUpdateThisFrame) {
@@ -17576,7 +17600,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
      }
  
      // Update portal
-@@ -1085,18 +1344,20 @@ namespace dxvk {
+@@ -1085,18 +1351,20 @@ namespace dxvk {
      // Update the input state, so we always have a reference to the original draw call state
      pBlas->frameLastTouched = m_device->getCurrentFrameId();
  
@@ -17609,7 +17633,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
      }
  
      if (drawCallState.getSkinningState().numBones > 0 &&
-@@ -1118,6 +1379,22 @@ namespace dxvk {
+@@ -1118,6 +1386,22 @@ namespace dxvk {
      const bool objectPickingActive = m_device->getCommon()->getResources().getRaytracingOutput()
        .m_primaryObjectPicking.isValid();
  
@@ -17632,7 +17656,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
      if (objectPickingActive && instance && g_allowMappingLegacyHashToObjectPickingValue) {
        auto meta = DrawCallMetaInfo {};
        {
-@@ -1197,18 +1474,304 @@ namespace dxvk {
+@@ -1197,18 +1481,304 @@ namespace dxvk {
          {}
        );
      }
@@ -17937,7 +17961,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
      auto iter = m_preCreationSurfaceMaterialMap.find(preCreationHash);
      if (iter != m_preCreationSurfaceMaterialMap.end()) {
        if (out_indexInCache) {
-@@ -1369,7 +1932,8 @@ namespace dxvk {
+@@ -1369,7 +1939,8 @@ namespace dxvk {
          thinFilmThicknessConstant, samplerIndex, displaceIn, displaceOut, 
          subsurfaceMaterialIndex, isUsingRaytracedRenderTarget,
          samplerFeedbackStamp,
@@ -17947,7 +17971,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
        };
  
        if (opaqueSurfaceMaterial.hasValidDisplacement()) {
-@@ -1565,8 +2129,407 @@ namespace dxvk {
+@@ -1565,8 +2136,407 @@ namespace dxvk {
        RtxOptions::useAnisotropicFiltering());
    }
  
@@ -18355,7 +18379,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
      // Attempt to convert the D3D9 light to RT
  
      std::optional<LightData> lightData = LightData::tryCreate(light);
-@@ -1685,6 +2648,141 @@ namespace dxvk {
+@@ -1685,6 +2655,141 @@ namespace dxvk {
      }
    }
  
@@ -18497,7 +18521,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
    void SceneManager::prepareSceneData(Rc<RtxContext> ctx, DxvkBarrierSet& execBarriers) {
      ScopedGpuProfileZone(ctx, "Build Scene");
  
-@@ -1723,8 +2821,13 @@ namespace dxvk {
+@@ -1723,8 +2828,13 @@ namespace dxvk {
  
      m_terrainBaker->prepareSceneData(ctx);
  
@@ -18512,7 +18536,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
  
      // If there are no instances, we should do nothing!
      if (m_instanceManager.getActiveCount() == 0) {
-@@ -1759,16 +2862,49 @@ namespace dxvk {
+@@ -1759,16 +2869,49 @@ namespace dxvk {
        if (!m_opacityMicromapManager.get() || 
            // Reset the manager on camera cuts
            m_enqueueDelayedClear) {
@@ -18563,7 +18587,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
        m_accelManager.invalidateOpacityMicromapBindings();
        m_instanceManager.notifySceneChanged();
        m_instanceManager.removeEventHandler(m_opacityMicromapManager.get());
-@@ -1783,10 +2919,38 @@ namespace dxvk {
+@@ -1783,10 +2926,38 @@ namespace dxvk {
      m_instanceManager.createViewModelInstances(ctx, m_cameraManager, m_rayPortalManager);
      m_instanceManager.createPlayerModelVirtualInstances(ctx, m_cameraManager, m_rayPortalManager);
  
@@ -18604,7 +18628,7 @@ index 2d2d2a0197cfad7bccd1609907c14643eb3a423c..720306fd929d54dfbd3f58d6d327011e
      m_lightManager.prepareSceneData(ctx, m_cameraManager);
  
      // Upload surface material buffer BEFORE the GPU culling dispatch so the
-@@ -1862,7 +3026,10 @@ namespace dxvk {
+@@ -1862,7 +3033,10 @@ namespace dxvk {
      m_accelManager.dispatchPointInstancerCulling(ctx, m_cameraManager, m_surfaceMaterialBuffer);
  
      // Build the TLAS
@@ -19480,7 +19504,7 @@ index 14fe1cc76602e046ee3bd1b05c95ed046f65e52b..4cb633aea1acf7b292b699de4d47382a
      // Additional methods needed by implementation
      void setSetting(const char* name, const char* value);
 diff --git a/src/dxvk/shaders/rtx/algorithm/geometry_resolver.slangh b/src/dxvk/shaders/rtx/algorithm/geometry_resolver.slangh
-index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698c993defd 100644
+index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..6e8eebe8bce441f5fd536f15e3e08d45d57727f1 100644
 --- a/src/dxvk/shaders/rtx/algorithm/geometry_resolver.slangh
 +++ b/src/dxvk/shaders/rtx/algorithm/geometry_resolver.slangh
 @@ -40,6 +40,7 @@
@@ -19499,7 +19523,21 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
  
    geometryResolverState.radiance = vec3(0.0f, 0.0f, 0.0f);
    geometryResolverState.attenuation = f16vec3(1.0f, 1.0f, 1.0f);
-@@ -273,7 +275,30 @@ void geometryResolverOutputSurface<
+@@ -179,8 +181,12 @@ void geometryResolverOutputMiss<
+     SecondaryHitDistance[pixelCoordinate] = missHitDistance;
+ 
+     // Note: Only write to stochastic buffers if this is the selected surface in the secondary surface case.
++    // Black & White (rtx.bwReflectionMissClear, 29 Dec 2026): the flag gates only the albedo and base reflectivity
++    // there, and a hit always writes those. Left alone on an unselected miss they keep the surface the pixel
++    // reflected in an earlier frame, which the composite pass lights with the denoiser's leftovers (it skips
++    // misses): pale square dots where moving waves swap a reflected shore for sky.
+     writeMissToGBuffer(
+-      pixelCoordinate, SELECTED_INTEGRATION_SURFACE, cb.secondaryCombinedNrd.missLinearViewZ,
++      pixelCoordinate, SELECTED_INTEGRATION_SURFACE || cb.bwReflectionMissClear > 0.f, cb.secondaryCombinedNrd.missLinearViewZ,
+       SecondaryConeRadius, SecondaryLinearViewZ,
+       SecondaryVirtualMotionVector,
+       SecondaryVirtualWorldShadingNormalPerceptualRoughness,
+@@ -273,7 +279,30 @@ void geometryResolverOutputSurface<
        GBUFFER_FEATURE_DLSSRR && cb.enableDLSSRR
        ? kDLSSRRDisocclusionThresholdValue
        : 1.f;
@@ -19531,7 +19569,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
  
      // Note: Fully use an alternate disocclusion threshold when specified, done by setting the mix value to 1.0 (this mixes
      // between the standard and alternate disocclusion threshold specified in the denoiser's settings).
-@@ -363,6 +388,14 @@ void geometryResolverOutputSurface<
+@@ -363,6 +392,14 @@ void geometryResolverOutputSurface<
        aliasedData0.PrimaryWorldPositionWorldTriangleNormal,
        PrimaryPositionError);
      PrimaryWorldInterpolatedNormal[pixelCoordinate] = float2x32ToSnorm2x16(sphereDirectionToSignedOctahedral(surfaceInteraction.interpolatedNormal));
@@ -19546,7 +19584,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
    }
    else if (SELECTED_INTEGRATION_SURFACE)
    {
-@@ -1680,6 +1713,7 @@ void geometryResolverVertex(
+@@ -1680,6 +1717,7 @@ void geometryResolverVertex(
    EmptyExtraArgs extraArgs, RayHitInfo rayHitInfo,
    inout GeometryResolverState geometryResolverState)
  {
@@ -19554,7 +19592,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
    // Setup resolve state
  
    // Note: Emissives are fine to approximate even on primary rays (since lighting rarely
-@@ -1726,7 +1760,10 @@ void geometryResolverVertex(
+@@ -1726,7 +1764,10 @@ void geometryResolverVertex(
      unorderedRayMask, geometryResolverState.portalSpace,
      useIntersectionBillboards,
      geometryResolverState.pixelCoordinate,
@@ -19566,7 +19604,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
      radianceAttenuation, emissiveRadiance,
      numUnorderedInteractions, surfaceIndex);
  
-@@ -1780,7 +1817,22 @@ void geometryResolverVertex(
+@@ -1780,7 +1821,22 @@ void geometryResolverVertex(
      isStochasticAlphaBlend, firstRayPortal,
      geometryResolverState.pomOpaqueSurfaceEncountered,
      isRaytracedRenderTarget,
@@ -19590,7 +19628,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
    
    if (cb.startInMediumMaterialIndex != SURFACE_INDEX_INVALID)
    {
-@@ -1826,6 +1878,9 @@ void geometryResolverVertex(
+@@ -1826,6 +1882,9 @@ void geometryResolverVertex(
    if (rayInteractionHasHit(rayInteraction))
    {
      geometryResolverState.accumulatedHitDistance += geometryResolverState.segmentHitDistance;
@@ -19600,7 +19638,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
  
  #ifndef GBUFFER_PSR
      // Object picking for first resolveVertex hit
-@@ -1833,11 +1888,24 @@ void geometryResolverVertex(
+@@ -1833,11 +1892,24 @@ void geometryResolverVertex(
      {
        // Write only if was OBJECT_PICKING_INVALID, i.e. write the very first resolveVertex
        // Object picking for decals
@@ -19625,7 +19663,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
      }
  #endif
    }
-@@ -1877,9 +1945,24 @@ void geometryResolverVertex(
+@@ -1877,9 +1949,24 @@ void geometryResolverVertex(
      return;
    }
  
@@ -19650,7 +19688,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
      updateNrcOnGBufferMiss(geometryResolverState.pixelCoordinate);
  
      // Note: Always write to primary surface for initial misses,
-@@ -1898,6 +1981,23 @@ void geometryResolverVertex(
+@@ -1898,6 +1985,23 @@ void geometryResolverVertex(
      return;
    }
  
@@ -19674,7 +19712,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
    // Construct RNG
    RNG randomState = createRNG(geometryResolverState.pixelCoordinate, cb.frameIdx);
  
-@@ -1975,7 +2075,24 @@ void geometryResolverVertex(
+@@ -1975,7 +2079,24 @@ void geometryResolverVertex(
      else
      {
        geometryResolverState.radiance += materialEmissiveRadiance * geometryResolverState.attenuation;
@@ -19699,7 +19737,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
  
      // Approximate the diffuse layer contribution
  
-@@ -2194,6 +2311,21 @@ void geometryResolverVertex(
+@@ -2194,6 +2315,21 @@ void geometryResolverVertex(
    else
    {
      // Output the Surface if no form of PSR should happen (Standard surface case)
@@ -19721,7 +19759,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
  
      // Note: Consider this surface the primary surface and the surface to invoke the integrator on when no PSR is done.
      geometryResolverOutputSurface<true, true>(
-@@ -2372,6 +2504,7 @@ void geometryPSRResolverVertex(
+@@ -2372,6 +2508,7 @@ void geometryPSRResolverVertex(
    EmptyExtraArgs extraArgs, RayHitInfo rayHitInfo,
    inout GeometryPSRResolverState geometryPSRResolverState)
  {
@@ -19729,7 +19767,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
    // Setup resolve state
    uint8_t psrType = geometryPSRResolverState.isTransmissionPSR ? psrTypeTransmission : psrTypeReflection;
  
-@@ -2515,10 +2648,54 @@ void geometryPSRResolverVertex(
+@@ -2515,10 +2652,54 @@ void geometryPSRResolverVertex(
      {
         emissiveRadiance += cb.domeLightArgs.radiance * sampleDomeLightTexture(LinearWrapSampler, ray.direction, cb.domeLightArgs.textureIndex, cb.domeLightArgs.worldToLightTransform) * radianceAttenuation;
      }
@@ -19785,7 +19823,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
      }
    }
  
-@@ -2589,8 +2766,14 @@ void geometryPSRResolverVertex(
+@@ -2589,8 +2770,14 @@ void geometryPSRResolverVertex(
      const vec3 materialEmissiveRadiance = polymorphicSurfaceMaterialInteractionEvalEmissiveRadiance(polymorphicSurfaceMaterialInteraction);
  
      geometryPSRResolverState.radiance += materialEmissiveRadiance * geometryPSRResolverState.attenuation;
@@ -19800,7 +19838,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
  
      // Approximate the diffuse layer contribution
  
-@@ -2899,7 +3082,184 @@ void geometryPSRResolver(inout GeometryPSRResolverState psrResolverState) {
+@@ -2899,7 +3086,184 @@ void geometryPSRResolver(inout GeometryPSRResolverState psrResolverState) {
    }
  }
  
@@ -19985,7 +20023,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
    // Initialize Geometry Resolver State
  
    // Note: Acts partially as live state due to some values being carried across both the
-@@ -3115,7 +3475,40 @@ vec4 geometryResolverReconstructSinglePortalAccumulatedRotation(PortalSpace2Bits
+@@ -3115,7 +3479,40 @@ vec4 geometryResolverReconstructSinglePortalAccumulatedRotation(PortalSpace2Bits
    return rayPortalHitInfo.encodedPortalToOpposingPortalDirection.unpackRotation();
  }
  
@@ -20027,7 +20065,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
    if (!cb.enableSeparateUnorderedApproximations || !cb.enableDecalMaterialBlending)
    {
      return;
-@@ -3191,6 +3584,15 @@ void geometryResolverApplyUnorderedDecalsPass(ivec2 pixelCoordinate) {
+@@ -3191,6 +3588,15 @@ void geometryResolverApplyUnorderedDecalsPass(ivec2 pixelCoordinate) {
      numUnorderedInteractions,
      decalEncountered, decalMemory, decalEmissiveRadiance, surfaceIndex);
  
@@ -20043,7 +20081,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
    if (GBUFFER_FEATURE_DEBUG_VIEW && cb.debugView == DEBUG_VIEW_PRIMARY_DECAL_ALBEDO)
    {
      MemoryDecalMaterialInteraction memory;
-@@ -3270,6 +3672,43 @@ void geometryResolverApplyUnorderedDecalsPass(ivec2 pixelCoordinate) {
+@@ -3270,6 +3676,43 @@ void geometryResolverApplyUnorderedDecalsPass(ivec2 pixelCoordinate) {
      pixelCoordinate,
      blendedPolymorphicSurfaceMaterialInteraction);
  
@@ -20087,7 +20125,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
    // Keep normal translucent materials on the legacy albedo fallback, but publish the decal-created
    // diffuse layer for denoiser demodulation/remodulation.
    if (materialType == surfaceMaterialTypeTranslucent)
-@@ -3300,6 +3739,117 @@ void geometryResolverApplyUnorderedDecalsPass(ivec2 pixelCoordinate) {
+@@ -3300,6 +3743,117 @@ void geometryResolverApplyUnorderedDecalsPass(ivec2 pixelCoordinate) {
    }
  }
  
@@ -20205,7 +20243,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
  void geometryPSRPreparePass(ivec2 pixelCoordinate) {
    GeometryFlags geometryFlags = geometryFlagsReadFromGBuffer(pixelCoordinate, SharedFlags);
  
-@@ -3357,6 +3907,17 @@ void geometryPSRPreparePass(ivec2 pixelCoordinate) {
+@@ -3357,6 +3911,17 @@ void geometryPSRPreparePass(ivec2 pixelCoordinate) {
    PolymorphicSurfaceMaterialInteraction polymorphicSurfaceMaterialInteraction =
      polymorphicSurfaceMaterialInteractionCreate(surfaceMaterialInteractionMemory);
  
@@ -20223,7 +20261,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
    if (cb.sssArgs.enableThinOpaque || cb.sssArgs.enableDiffusionProfile)
    {
      const SubsurfaceMaterialInteraction subsurfaceMaterialInteraction =
-@@ -3512,7 +4073,8 @@ void geometryPSRPreparePass(ivec2 pixelCoordinate) {
+@@ -3512,7 +4077,8 @@ void geometryPSRPreparePass(ivec2 pixelCoordinate) {
    geometryFlagsWriteToGBuffer(geometryFlags, pixelCoordinate, SharedFlags);
  }
  
@@ -20233,7 +20271,7 @@ index fdcc73d8fbe413984cda849ab6c9cc5ac252bb95..d2b3aa06533463a724a0eef39671f698
    GeometryFlags geometryFlags = geometryFlagsReadFromGBuffer(pixelCoordinate, SharedFlags);
  
    // Early out if the PSR pass currently executing does not handle a requested PSR type
-@@ -3629,3 +4191,13 @@ void geometryPSRResolverPass(ivec2 pixelCoordinate) {
+@@ -3629,3 +4195,13 @@ void geometryPSRResolverPass(ivec2 pixelCoordinate) {
      geometryFlagsWriteToGBuffer(geometryFlags, pixelCoordinate, SharedFlags);
    }
  }
@@ -25944,10 +25982,10 @@ index 136160d25811917d5d61984d71509dc49ac7b590..6d0c57170fd9f16c38b194435d675ac5
    bool hasValidDisplacement() {
      return flags & OPAQUE_SURFACE_MATERIAL_FLAG_HAS_DISPLACEMENT;
 diff --git a/src/dxvk/shaders/rtx/concept/surface_material/translucent_surface_material_interaction.slangh b/src/dxvk/shaders/rtx/concept/surface_material/translucent_surface_material_interaction.slangh
-index 27ec1b76fcc38a24d062af94b7168393c5ead8f5..30f1b782de2e41a47f7d9069e579b2dcbb0e0988 100644
+index 27ec1b76fcc38a24d062af94b7168393c5ead8f5..8140230432ec6470de2dfb79d36e6b9993ccbe55 100644
 --- a/src/dxvk/shaders/rtx/concept/surface_material/translucent_surface_material_interaction.slangh
 +++ b/src/dxvk/shaders/rtx/concept/surface_material/translucent_surface_material_interaction.slangh
-@@ -41,6 +41,306 @@ f16vec3 translucentSurfaceMaterialInteractionResolveTransmittanceColor(f16vec3 t
+@@ -41,6 +41,336 @@ f16vec3 translucentSurfaceMaterialInteractionResolveTransmittanceColor(f16vec3 t
    return gammaToLinear(transmittanceColor);
  }
  
@@ -25970,6 +26008,21 @@ index 27ec1b76fcc38a24d062af94b7168393c5ead8f5..30f1b782de2e41a47f7d9069e579b2dc
 +  const vec2 s = f * f * (3.f - 2.f * f);
 +  return lerp(lerp(bwSeaHash(i), bwSeaHash(i + vec2(1, 0)), s.x),
 +              lerp(bwSeaHash(i + vec2(0, 1)), bwSeaHash(i + vec2(1, 1)), s.x), s.y) - .5f;
++}
++
++// Two independent noises (each as bwSeaNoise) from the same four hashes, for the price of one: the hash's low and high halves.
++vec2 bwSeaHash2(vec2 c) {
++  uvec2 u = uvec2(ivec2(c) + 32768);
++  uint h = u.x * 73856093u ^ u.y * 19349663u;
++  h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
++  return vec2(float(h & 0xffffu), float(h >> 16)) / 65535.f;
++}
++
++vec2 bwSeaNoise2(vec2 p) {
++  const vec2 i = floor(p), f = p - i;
++  const vec2 s = f * f * (3.f - 2.f * f);
++  return lerp(lerp(bwSeaHash2(i), bwSeaHash2(i + vec2(1, 0)), s.x),
++              lerp(bwSeaHash2(i + vec2(0, 1)), bwSeaHash2(i + vec2(1, 1)), s.x), s.y) - .5f;
 +}
 +
 +// rtx.bwSeaWaveModel = 1: an analytic wave field instead of the normal map.
@@ -26051,7 +26104,7 @@ index 27ec1b76fcc38a24d062af94b7168393c5ead8f5..30f1b782de2e41a47f7d9069e579b2dc
 +  return bwSeaNoise(p) + .5f * bwSeaNoise(q);
 +}
 +
-+vec2 bwSeaSpectrumSlope(vec2 p, float t, float footprint, float depth, out float crest) {
++vec2 bwSeaSpectrumSlope(vec2 p, float t, float footprint, float depth, float farWander, out float crest) {
 +  const float L = max(cb.bwSeaWavePeriod, 1.e-2f) * 2.73f;
 +  const float deepness = smoothstep(0.f, max(cb.bwSeaCalmDepth, 1.e-3f), depth);
 +  const float calmLong = lerp(saturate(cb.bwSeaShallowCalm), 1.f, deepness);
@@ -26114,7 +26167,18 @@ index 27ec1b76fcc38a24d062af94b7168393c5ead8f5..30f1b782de2e41a47f7d9069e579b2dc
 +      amp *= max(1.f + 2.f * cb.bwSeaSwellGroups * bwSeaNoise(pg), 0.f);
 +    }
 +    const vec2 q = p + warp + (family == 0u ? vec2(0.f) : (family == 1u ? warpFine : warpFine + warpChop));
-+    const float phase = k * dot(d, q) - omega * t + 6.2831853f * h3;
++    float phase = k * dot(d, q) - omega * t + 6.2831853f * h3;
++    // rtx.bwSeaFarWander (29 Dec 2026): from far off, a few long straight trains crossing at an angle read as a
++    // lattice of bands. There each swell and wind-sea train's phase wanders and its height varies (value noise over
++    // 3 wavelengths along its travel, 1.5 along its crests, moving at the group speed; 1.14 keeps its mean square),
++    // so its crests bend and end. farWander is 0 on near water (rtx.bwSeaFarWanderReach), which is untouched.
++    if (family != 2u && farWander > 0.f) {
++      const vec2 pf = vec2((dot(p, d) - (.5f * omega / k) * t) / (3.f * l) + 97.3f * h1,
++                           dot(p, vec2(-d.y, d.x)) / (1.5f * l) + 61.7f * h2);
++      const vec2 wander = bwSeaNoise2(pf);
++      phase += 6.2831853f * cb.bwSeaFarWander * farWander * wander.x;
++      amp *= lerp(1.f, max(1.f + 2.5f * wander.y, 0.f) * (1.f / 1.14f), farWander);
++    }
 +    const float sp = sin(phase), cp = cos(phase);
 +    const float shape = exp(sharp * (sp - 1.f));
 +    // height = (a / k) exp(sharp (sin - 1)): slope = a sharp cos exp(...) d, with
@@ -26208,7 +26272,11 @@ index 27ec1b76fcc38a24d062af94b7168393c5ead8f5..30f1b782de2e41a47f7d9069e579b2dc
 +  if (cb.bwSeaWaveModel > 1.5f) {
 +    const float depth = si.vertexColor.r * 32.f;
 +    float crest = 0.f;
-+    const vec2 slope = bwSeaClampGrazing(bwSeaSpectrumSlope(p, t, footprint, depth, crest) * cb.bwSeaWaveStrength * 4.f * calmFar, viewDirection);
++    // How far off the water is, stretched by the grazing angle as the footprint is, but the same at any render
++    // resolution: about 1500 at the far shore of a lagoon seen from its beach, 2000 and up on the open sea from a peak.
++    const float reach = length(si.position - cameraGetWorldPosition(cb.camera)) / max(abs(viewDirection.y), .01f);
++    const float farWander = cb.bwSeaFarWander > 0.f ? smoothstep(cb.bwSeaFarWanderReach, 2.f * cb.bwSeaFarWanderReach, reach) : 0.f;
++    const vec2 slope = bwSeaClampGrazing(bwSeaSpectrumSlope(p, t, footprint, depth, farWander, crest) * cb.bwSeaWaveStrength * 4.f * calmFar, viewDirection);
 +    // Whitecaps: only where the wind-sea crests pile up in a gust. rtx.bwSeaFoamNight: fading at night (moonlit on
 +    // the dark sea they read as rows of pale glints along the parallel wind-sea crests; 2001 has none).
 +    if (cb.bwSeaWhitecaps > 0.f)
@@ -26254,7 +26322,7 @@ index 27ec1b76fcc38a24d062af94b7168393c5ead8f5..30f1b782de2e41a47f7d9069e579b2dc
  // Translucent Surface Material Interaction Functions
  
  TranslucentSurfaceMaterialInteraction translucentSurfaceMaterialInteractionCreate(
-@@ -59,7 +359,9 @@ TranslucentSurfaceMaterialInteraction translucentSurfaceMaterialInteractionCreat
+@@ -59,7 +389,9 @@ TranslucentSurfaceMaterialInteraction translucentSurfaceMaterialInteractionCreat
    vec4 emissiveColorSample;
  
    bool secondNormalLoaded = false;
@@ -26265,7 +26333,7 @@ index 27ec1b76fcc38a24d062af94b7168393c5ead8f5..30f1b782de2e41a47f7d9069e579b2dc
    {
      vec2 uvSize, uvBias;
      calcSpritesheetValues(
-@@ -112,6 +414,12 @@ TranslucentSurfaceMaterialInteraction translucentSurfaceMaterialInteractionCreat
+@@ -112,6 +444,12 @@ TranslucentSurfaceMaterialInteraction translucentSurfaceMaterialInteractionCreat
      }
      normal = normalize(mul(tangentToWorld, tangentNormal));
    }
@@ -26278,7 +26346,7 @@ index 27ec1b76fcc38a24d062af94b7168393c5ead8f5..30f1b782de2e41a47f7d9069e579b2dc
  
    // Note: Diffuse layer override encapsulated in if the diffuse layer flag is set or not as this override is able to be done on the CPU.
    const bool useDiffuseLayer = translucentSurfaceMaterial.flags & TRANSLUCENT_SURFACE_MATERIAL_FLAG_USE_DIFFUSE_LAYER;
-@@ -184,6 +492,15 @@ TranslucentSurfaceMaterialInteraction translucentSurfaceMaterialInteractionCreat
+@@ -184,6 +522,15 @@ TranslucentSurfaceMaterialInteraction translucentSurfaceMaterialInteractionCreat
    translucentSurfaceMaterialInteraction.sourcePackedGammaEmissiveColor = colorToR5G6B5(linearToGammaFast(emissiveColor));
  
    translucentSurfaceMaterialInteraction.flags = translucentSurfaceMaterial.flags;
@@ -26294,7 +26362,7 @@ index 27ec1b76fcc38a24d062af94b7168393c5ead8f5..30f1b782de2e41a47f7d9069e579b2dc
  
    return translucentSurfaceMaterialInteraction;
  }
-@@ -308,6 +625,31 @@ SurfaceMaterialInteractionLobeInformation translucentSurfaceMaterialInteractionG
+@@ -308,6 +655,31 @@ SurfaceMaterialInteractionLobeInformation translucentSurfaceMaterialInteractionG
    return surfaceMaterialInteractionLobeInformation;
  }
  
@@ -26326,7 +26394,7 @@ index 27ec1b76fcc38a24d062af94b7168393c5ead8f5..30f1b782de2e41a47f7d9069e579b2dc
  SurfaceMaterialInteractionLobeSample translucentSurfaceMaterialInteractionCalcLobeSample(
    TranslucentSurfaceMaterialInteraction translucentSurfaceMaterialInteraction,
    float random,
-@@ -342,7 +684,8 @@ SurfaceMaterialInteractionLobeSample translucentSurfaceMaterialInteractionCalcLo
+@@ -342,7 +714,8 @@ SurfaceMaterialInteractionLobeSample translucentSurfaceMaterialInteractionCalcLo
    {
      // Note: Fine to use evalTranslucentSchlickFresnel here as the influence of TIR on the function will never have to be taken into account due to being outside
      // the medium.
@@ -26336,7 +26404,7 @@ index 27ec1b76fcc38a24d062af94b7168393c5ead8f5..30f1b782de2e41a47f7d9069e579b2dc
    }
  
    // Calculate lobe probabilities
-@@ -481,7 +824,8 @@ SurfaceMaterialInteractionSample translucentSurfaceMaterialInteractionCalcSpecul
+@@ -481,7 +854,8 @@ SurfaceMaterialInteractionSample translucentSurfaceMaterialInteractionCalcSpecul
    // Calculate the fresnel of the sample
  
    const float outsideFresnel = evalTranslucentSchlickFresnelTIR(
@@ -26346,7 +26414,7 @@ index 27ec1b76fcc38a24d062af94b7168393c5ead8f5..30f1b782de2e41a47f7d9069e579b2dc
    const float insideFresnel = evalTranslucentSchlickFresnelTIR(
      translucentSurfaceMaterialInteraction.baseReflectivity, insideRelativeRefractiveIndex, refractedDirectionDotMicrofacetNormal);
  
-@@ -582,7 +926,8 @@ SurfaceMaterialInteractionSample translucentSurfaceMaterialInteractionCalcSpecul
+@@ -582,7 +956,8 @@ SurfaceMaterialInteractionSample translucentSurfaceMaterialInteractionCalcSpecul
    // Note: This is done in advance to determine TIR before BRDF/BTDF evaluation
  
    const float outsideFresnel = evalTranslucentSchlickFresnelTIR(
@@ -26356,7 +26424,7 @@ index 27ec1b76fcc38a24d062af94b7168393c5ead8f5..30f1b782de2e41a47f7d9069e579b2dc
    const float insideFresnel = evalTranslucentSchlickFresnelTIR(
      translucentSurfaceMaterialInteraction.baseReflectivity, insideRelativeRefractiveIndex, refractedDirectionDotMicrofacetNormal);
  
-@@ -796,7 +1141,8 @@ SurfaceMaterialInteractionPSRSample translucentSurfaceMaterialInteractionCalcPSR
+@@ -796,7 +1171,8 @@ SurfaceMaterialInteractionPSRSample translucentSurfaceMaterialInteractionCalcPSR
    // Calculate the fresnel of the sample
  
    const float outsideFresnel = evalTranslucentSchlickFresnelTIR(
@@ -26366,7 +26434,7 @@ index 27ec1b76fcc38a24d062af94b7168393c5ead8f5..30f1b782de2e41a47f7d9069e579b2dc
    const float insideFresnel = evalTranslucentSchlickFresnelTIR(
      translucentSurfaceMaterialInteraction.baseReflectivity, insideRelativeRefractiveIndex, refractedDirectionDotMicrofacetNormal);
  
-@@ -938,7 +1284,8 @@ SurfaceMaterialInteractionPSRSample translucentSurfaceMaterialInteractionCalcPSR
+@@ -938,7 +1314,8 @@ SurfaceMaterialInteractionPSRSample translucentSurfaceMaterialInteractionCalcPSR
    // Note: This is done in advance to determine TIR before BRDF/BTDF evaluation
  
    const float outsideFresnel = evalTranslucentSchlickFresnelTIR(
@@ -26926,7 +26994,7 @@ index 79643ac3b90795fa5f89873645b688bb4d34eda4..c8c4b8025c46c8e050ecba07c0c67f4d
 +// Black & White (rtx.bwSeaGlowNightUnmetered): the G-buffer's unmetered glow luminance in, its share of the pixel out
 +#define COMPOSITE_BW_SEA_UNMETERED                                  57
 diff --git a/src/dxvk/shaders/rtx/pass/demodulate/demodulate.comp.slang b/src/dxvk/shaders/rtx/pass/demodulate/demodulate.comp.slang
-index 5eb4fedbde59002edbcb672541332a0cab997eeb..deccfa87c7cc8b42a904da616ec65489f855be62 100644
+index 5eb4fedbde59002edbcb672541332a0cab997eeb..93f6d433973acc90d69064827df5259b771d937a 100644
 --- a/src/dxvk/shaders/rtx/pass/demodulate/demodulate.comp.slang
 +++ b/src/dxvk/shaders/rtx/pass/demodulate/demodulate.comp.slang
 @@ -634,8 +634,25 @@ PrimaryDemodulationSignals demodulatePrimaryPath(
@@ -26957,6 +27025,19 @@ index 5eb4fedbde59002edbcb672541332a0cab997eeb..deccfa87c7cc8b42a904da616ec65489
    }
  
    // Overwrite the direct specular HitT with the indirect specular HitT. The denoiser uses HitT
+@@ -727,8 +744,11 @@ SecondaryDemodulationSignals demodulateSecondaryPath(
+   // Note: Virtual world normal used so direction does not need to be read from the GBuffer; the camera direction
+   // can be re-derived since virtual normals are oriented with respect to the camera.
+   const float secondaryNormalDotViewDirection = dot(secondaryVirtualWorldNormal, -primaryRayDirections.worldDirection);
+-  const vec3 secondarySpecularAlbedo = evalSpecularAlbedoGGXSchlick(
++  vec3 secondarySpecularAlbedo = evalSpecularAlbedoGGXSchlick(
+     secondaryBaseReflectivity, calcRoughness(secondaryPerceptualRoughness), secondaryNormalDotViewDirection);
++  // Black & White (rtx.bwReflectionMissClear 2): no surface there (a real one never has zero base reflectivity), so
++  // no share at all; the formula alone leaves its grazing-angle part.
++  if (cb.bwReflectionMissClear > 1.5f && all(secondaryBaseReflectivity == vec3(0.f))) secondarySpecularAlbedo = vec3(0.f);
+   // Note: Overwrites the base reflectivity in this buffer; composite remodulates with this value.
+   aliasedData1.SecondarySpecularAlbedo[pixelCoordinate].xyz = secondarySpecularAlbedo;
+ 
 diff --git a/src/dxvk/shaders/rtx/pass/gbuffer/gbuffer_binding_indices.h b/src/dxvk/shaders/rtx/pass/gbuffer/gbuffer_binding_indices.h
 index 1e891886a08d46f012eb7f344f7f9fe5b96dca9d..b16b6787cf199f4c9b13defc65b7f0b590c750bc 100644
 --- a/src/dxvk/shaders/rtx/pass/gbuffer/gbuffer_binding_indices.h
@@ -28009,7 +28090,7 @@ index 488f64d807dc797100e79e01b1312e9721d9b8dc..80c3f5a40d5ba247e75430ce0d02d37c
    float midtones   = calcBt709Luminance(linearToGamma(ACESFilm(inpColor                , cb.useLegacyACES)));
    float shadows    = calcBt709Luminance(linearToGamma(ACESFilm(inpColor * cb.shadows   , cb.useLegacyACES)));
 diff --git a/src/dxvk/shaders/rtx/pass/raytrace_args.h b/src/dxvk/shaders/rtx/pass/raytrace_args.h
-index c65b1dbd15e73846a0c6a69f67f40301d4794622..8665436380530449b62dc8733d8bdcb9155d980f 100644
+index c65b1dbd15e73846a0c6a69f67f40301d4794622..0913e3541049f88f57d1ddf527e07f5ab0cc5bb5 100644
 --- a/src/dxvk/shaders/rtx/pass/raytrace_args.h
 +++ b/src/dxvk/shaders/rtx/pass/raytrace_args.h
 @@ -38,6 +38,8 @@
@@ -28432,15 +28513,15 @@ index c65b1dbd15e73846a0c6a69f67f40301d4794622..8665436380530449b62dc8733d8bdcb9
 +  float bwTerrainRockFieldKeepStone;
 +  float bwTerrainRockFieldCut;
 +  float bwTerrainRockFieldParallaxStone;
-+  float bwTerrainRockFieldPad0;
++  float bwReflectionMissClear;           // Black & White (rtx.bwReflectionMissClear): > 0 = reflections that see only sky drop the last surface's colour (0 = old)
 +  float bwSeaUnresolvedFresnel;          // Black & White (rtx.bwSeaUnresolvedFresnel): Fresnel over unresolved wave facets (0 = old)
 +  float bwSeaUnresolvedSkyBlur;          // Black & White (rtx.bwSeaUnresolvedSkyBlur): sky blur from unresolved slope (0 = old)
 +  float bwSeaSwellSpread;                // Black & White (rtx.bwSeaSwellSpread): swell direction spread (.3 = old)
 +  float bwSeaSwellRatio;                 // Black & White (rtx.bwSeaSwellRatio): swell wavelength ratio (.87 = old)
 +  float bwSeaSwellGroups;                // Black & White (rtx.bwSeaSwellGroups): per-train swell amplitude variation (0 = old)
 +  float bwTerrainPaintChroma;            // Black & White (rtx.bwTerrainPaintChroma): 0..1 sharp-page chroma blend where paintE fires (0 = old)
-+  float bwSeaUnresolvedPad1;
-+  float bwSeaUnresolvedPad2;
++  float bwSeaFarWander;                  // Black & White (rtx.bwSeaFarWander): far swell and wind-sea crests wander and break up (0 = old)
++  float bwSeaFarWanderReach;             // Black & White (rtx.bwSeaFarWanderReach): starts at this distance / sin(view elevation), full at twice it
 +
    // NOTE: Add structs to the top section of RaytraceArgs, not the bottom.
    // NOTE: bool does not work in debug builds, use uint instead.

@@ -38,4 +38,4 @@ Use `mesh.arrays()` on a nonempty part to retrieve vertices, normals, UVs and tr
 | [temple.py](temple.py) | Four temple styles, alignment steps 0 through 8, weathered red enamel, blue roofs and gold trim. The neutral step is 4. Pass a square RGB float array in the range 0 to 1 and clip the result before encoding. |
 | [village.py](village.py), [bcn.py](bcn.py) | Tileable relief, thatch filters, mip processing and DDS block compression |
 
-The wheat and coat modules adapt an earlier portable toolset. The remaining modules select routines from the Compact RC3 source tree. Interfaces for the temple and wheat painters accept your own image arrays instead of opening installed textures. Use fresh external destinations for any exported images, meshes or DDS files.
+The wheat and coat modules adapt an earlier portable toolset. The remaining modules select routines from the version 1.0 source tree. Interfaces for the temple and wheat painters accept your own image arrays instead of opening installed textures. Use fresh external destinations for any exported images, meshes or DDS files.

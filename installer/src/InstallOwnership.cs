@@ -42,6 +42,7 @@ internal sealed class InstallOwnership
         var values = new Dictionary<string,object> {
             { "DisplayName", title + " (" + Tag + ")" }, { "InstallLocation", Folder },
             { "UninstallString", Command }, { "InstallationId", id },
+            { "DisplayIcon", Path.Combine(Folder, "Play Black & White.exe") },
             { "Publisher", "Black & White RTX Remaster" }, { "NoModify", 1 }, { "NoRepair", 1 }
         };
         if (release != null) values.Add("DisplayVersion", release);

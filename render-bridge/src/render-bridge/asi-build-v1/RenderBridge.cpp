@@ -13,6 +13,7 @@
 #include <share.h>
 #include <intrin.h>
 #include "CreatureBlend.h"
+#include "SkinnedCheck.h"
 #include "RenderBridgeDevice7ComposeV1.h"
 #include "CombinedNativePinsV1.h"
 #include "AddressSpaceV1.h"
@@ -3356,6 +3357,7 @@ static void Observe(LONG frame) {
     }
 }
 }
+#include "MemoryReserve.inc"   // [memory] reserve_mb: address space kept back for a refused operator new
 static HRESULT STDMETHODCALLTYPE TraceBegin(IDirect3DDevice7* device) {
     ShotDevice=device;
     device_state_cache::EnsureDevice(device);
@@ -3364,6 +3366,7 @@ static HRESULT STDMETHODCALLTYPE TraceBegin(IDirect3DDevice7* device) {
     perf_sections::gameThread=GetCurrentThreadId();
     perf_sections::Section perfBegin(perf_sections::Begin);
     LONG frame=InterlockedIncrement(&Frames);
+    memory_reserve::Tick(frame);
     presentation::Observe(frame);
     table_island::Tick();
     bw_capture::SceneTick();
@@ -8885,6 +8888,7 @@ bool bw_generation_device7_v1::prepareRenderBridgeConfiguration() {
         }
         fflush(LogFile);
     }
+    memory_reserve::Configure(configuration);
 #ifdef BW_LABEL_TRACE
     label_trace_v1::Configure(configuration);
     island_terrain::Configure(configuration);

@@ -220,6 +220,40 @@ static bool workerFillAll = false;
 static size_t workerFillMb = 64;
 static thread_local bool onWorker = false;   // this thread is the mesh worker: it never rebuilds the shared arrays
 static SRWLOCK fieldLock = SRWLOCK_INIT;     // the worker reads altitude, cellFlags and field under it (shared)
+// Refused memory (29 Dec 2026). The game is a 32-bit process and can run out of address space. An allocation then
+// throws std::bad_alloc, and one that nobody catches ends the game: on the mesh worker nobody did. Now each step of
+// the terrain mesh that allocates gives up that step alone, leaves its state as it was and calls NoteRefused: a
+// block keeps the mesh it has, or shows the game's own terrain (the route of every draw the mesh cannot serve),
+// and is tried again RefusedRetry frames later. worker::Relieve then pauses the work done ahead of need.
+static const LONG RefusedRetry = 240;        // bridge frames
+static volatile LONG refusedCount = 0;       // both threads, never reset
+// The log lock, or false after a short wait: a log line elsewhere can ask for a ground height (and so end up here)
+// while its own thread holds the lock, which would wait for ever.
+static bool TryLogLock() {
+    for (int k = 0; k < 40; ++k) { if (TryAcquireSRWLockExclusive(&LogLock)) return true; Sleep(k < 32 ? 0 : 1); }
+    return false;
+}
+static void NoteRefused(const char* what, int bx, int bz) {
+    static volatile LONG logNext = 0;        // at most one line per 600 frames; "refused" carries the total
+    const LONG total = InterlockedIncrement(&refusedCount), now = Frames, next = logNext;
+    if (!LogFile || now < next || InterlockedCompareExchange(&logNext, now + 600, next) != next) return;
+    const auto space = bw_address_space::Measure();
+    if (!TryLogLock()) { InterlockedExchange(&logNext, next); return; }
+    fprintf(LogFile, "{\"event\":\"terrain-mesh-refused\",\"frame\":%ld,\"camera\":%ld,\"what\":\"%s\",\"block\":[%d,%d],\"worker\":%d,\"refused\":%ld,\"free_mb\":%lu,\"largest_free_mb\":%lu}\n",
+        now, bw_capture::CameraFrameNow(), what, bx, bz, onWorker ? 1 : 0, total, DWORD((space.freeLow + space.freeHigh) >> 20),
+        DWORD((std::max)(space.largestLow, space.largestHigh) >> 20));
+    fflush(LogFile);
+    ReleaseSRWLockExclusive(&LogLock);
+}
+// [mesh] fail_alloc_every=N (test only; 0 = off): every Nth AllocPoint, each beside an allocation of the terrain mesh,
+// throws as a refused allocation does. fail_alloc_until=F: only up to camera frame F (0 = no end), to see the recovery.
+static LONG failAllocEvery = 0, failAllocUntil = 0;
+static void AllocPoint() {
+    static volatile LONG points = 0;
+    if (failAllocEvery <= 0 || (failAllocUntil > 0 && bw_capture::CameraFrameNow() > failAllocUntil)) return;
+    if (InterlockedIncrement(&points) % failAllocEvery == 0) throw std::bad_alloc();
+}
+static LONG settingsVersion = 1;
 static int fine = 4;
 static int diagonal = 2;
 static bool smooth = true;
@@ -489,11 +523,30 @@ static int fieldPoolMax = 0;      // [mesh] shore_pool_max (EnsureField)
 static bool fieldCubic = false;   // [mesh] shore_cubic
 static std::vector<float> field;
 static LONG fieldCount = -3; static DWORD fieldFirst = 0;
+static void BuildField();
 static void EnsureField() {
-    using namespace terrain_heights;
+    static LONG retryAt = 0;   // after a refused allocation: the frame of the next try
     if (onWorker) return;
     FillFlags();
     if (!shoreDirty && fieldCount == flagsCount && fieldFirst == flagsFirst && !field.empty()) return;
+    if (retryAt && Frames < retryAt) return;
+    try { AllocPoint(); BuildField(); }
+    catch (...) {
+        // Memory refused: this land's last field serves meanwhile. Another land's does not (FieldAt: land everywhere).
+        if (fieldCount != flagsCount || fieldFirst != flagsFirst) {
+            AcquireSRWLockExclusive(&fieldLock); field.clear(); ReleaseSRWLockExclusive(&fieldLock);
+        }
+        retryAt = Frames + RefusedRetry;
+        NoteRefused("shore-field", -1, -1);
+        return;
+    }
+    if (retryAt) {   // what was built meanwhile (blocks, seabed colours) is built again
+        AcquireSRWLockExclusive(&fieldLock); retryAt = 0; ++fieldVersion; ++settingsVersion; ReleaseSRWLockExclusive(&fieldLock);
+    }
+}
+// Throws if memory is refused, with the field as it was.
+static void BuildField() {
+    using namespace terrain_heights;
     std::vector<float> a(size_t(Side) * Side), b(a.size());
     const float k = Scale() * fieldGain;
     const float activeAltMax = fieldAltMax;
@@ -569,6 +622,7 @@ static void EnsureField() {
 }
 static float FieldAt(float x, float z) {
     using terrain_heights::Side;
+    if (field.empty()) return fieldRange;   // memory was refused (EnsureField): land, as FieldAlpha
     const float fx = x / terrain_heights::Cell, fz = z / terrain_heights::Cell;
     if (!(fx > -2.f && fz > -2.f && fx < Side + 1.f && fz < Side + 1.f)) return -fieldRange;   // off the land: open sea
     const int x0 = int(std::floor(fx)), z0 = int(std::floor(fz));
@@ -847,9 +901,16 @@ static int surfF = 0;
 static const int TileCells = 16, TileSide = Cells / TileCells + 1;   // the extra tile row holds the last fine points
 static int cacheBudgetMb = 0;
 static volatile LONG cacheAllocFailed = 0;
+static volatile LONG tileRetryAt = 0;   // a tile was refused: no other is asked for before this frame (each point would ask)
+static void* TileAlloc(size_t bytes) {
+    if (Frames < tileRetryAt) return nullptr;
+    void* p = malloc(bytes);
+    if (!p) { InterlockedExchange(&tileRetryAt, Frames + RefusedRetry); NoteRefused("height-cache", -1, -1); }
+    return p;
+}
 static void NoteCacheFallback(const char* which) {
-    if (InterlockedExchange(&cacheAllocFailed, 1) || !LogFile) return;
-    AcquireSRWLockExclusive(&LogLock);
+    if (cacheAllocFailed || !LogFile || !TryAcquireSRWLockExclusive(&LogLock)) return;   // no wait: asked for at every point
+    if (InterlockedExchange(&cacheAllocFailed, 1)) { ReleaseSRWLockExclusive(&LogLock); return; }
     fprintf(LogFile, "{\"event\":\"terrain-mesh-cache-fallback\",\"frame\":%ld,\"cache\":\"%s\",\"note\":\"tile not allocated; values computed directly\"}\n", Frames, which);
     fflush(LogFile);
     ReleaseSRWLockExclusive(&LogLock);
@@ -877,7 +938,7 @@ static SurfTile* SurfTileAt(int tx, int tz, int F, bool make) {
     if (t || !make) return t;
     const size_t bytes = offsetof(SurfTile, v) + TileBytes(sizeof(float), F);
     if (cacheBudgetMb > 0 && size_t(surfTileCount + 1) * bytes > size_t(cacheBudgetMb) << 20) { NoteCacheFallback("surface"); return nullptr; }
-    SurfTile* n = static_cast<SurfTile*>(malloc(bytes));
+    SurfTile* n = static_cast<SurfTile*>(TileAlloc(bytes));
     if (!n) { NoteCacheFallback("surface"); return nullptr; }
     memset(n->stamp, 0, sizeof(n->stamp));
     const size_t count = TileBytes(1, F);
@@ -1139,7 +1200,7 @@ static LimitedTile* LimitedTileAt(int tx, int tz, int F) {
         if (oldest < 0) { NoteCacheFallback("limited"); return nullptr; }
         t = limitedTiles[oldest]; limitedTiles[oldest] = nullptr;
     } else {
-        t = static_cast<LimitedTile*>(malloc(bytes));
+        t = static_cast<LimitedTile*>(TileAlloc(bytes));
         if (!t) { NoteCacheFallback("limited"); return nullptr; }
         ++limitedTileCount;
     }
@@ -1448,6 +1509,7 @@ struct Variant {
     DWORD applied[289][2] = {};       // [mesh] variant_lean: node colours as of the last ApplyColours
     unsigned char appliedKnown[289] = {};
     bool coloured = false;            // ApplyColours has run (else the block's built colours stand)
+    bool coloursDue = false;          // new node colours not applied yet: memory was refused
 };
 struct Entry {
     const void* block = nullptr;
@@ -1459,6 +1521,7 @@ struct Entry {
     LONG hashVersion = 0;
     LONG hashEpoch = 0;
     LONG lastUse = 0;
+    LONG retryAt = 0;   // memory was refused for its mesh: the frame of the next try (BuildNow)
     bool hasShore = false;
     bool hasShoreApron = false;
     bool hasSteep = false;
@@ -1476,7 +1539,6 @@ struct Entry {
     std::vector<unsigned char> rockGame;    // [mesh] rock_field_game: each vertex's ground-table rock share (green)
 };
 static std::vector<Entry> cache;
-static LONG settingsVersion = 1;
 // [mesh] settle_rebuild=N (20 Nov 2026): every cached block mesh is rebuilt once, N bridge frames
 // after the first mesh draw of a land. Blocks built while the land was still loading kept stale
 // shore colours and heights: straight-edged red wedges on Land 1's beaches at dusk that vanished
@@ -1557,6 +1619,7 @@ static void Build(Entry& e) {
     const int N = 18 * F + 1;              // fine points with a one-cell apron round the block
     const int X0 = (e.bx - 1) * F, Z0 = (e.bz - 1) * F;
     const float step = terrain_heights::Cell / F;
+    AllocPoint();
     std::vector<float> y(size_t(N) * N);
     for (int pz = 0; pz < N; ++pz) for (int px = 0; px < N; ++px) {
         const int X = X0 + px, Z = Z0 + pz;
@@ -1582,6 +1645,7 @@ static void Build(Entry& e) {
         for (int pz = 0; pz < N; ++pz) for (int px = 0; px < N; ++px) RockSideAt(X0 + px, Z0 + pz, F, sx[size_t(pz) * N + px], sz[size_t(pz) * N + px]);
     }
     // Face normals summed per point and per incident cell (slot: which side of the point the cell lies).
+    AllocPoint();
     std::vector<float> acc(size_t(N) * N * 4 * 3, 0.f);
     // [mesh] cliff_split: unit face normals summed per point and per group (0 ground, 1 cliff).
     const float cliffSplitNow = cliffSplit;
@@ -1677,6 +1741,7 @@ static void Build(Entry& e) {
     std::vector<int> groupIndex;   // [mesh] cliff_split: per point, the ground and cliff vertices (-1: not split)
     if (cliffOn) groupIndex.assign(size_t(M) * M * 2, -1);
     for (int qz = 0; qz < M; ++qz) for (int qx = 0; qx < M; ++qx) {
+        if (!qx && qz % (4 * F) == 0) AllocPoint();   // the vertex list grows
         const int px = qx + F, pz = qz + F;
         float n[4][3]; bool has[4] = {};
         for (int s = 0; s < 4; ++s) {
@@ -1747,6 +1812,7 @@ static void Build(Entry& e) {
         }
     }
     for (int cj = 1; cj <= 16; ++cj) for (int ci = 1; ci <= 16; ++ci) {
+        if (ci == 1 && (cj & 3) == 1) AllocPoint();   // the index list grows
         e.cellStart[(cj - 1) * 16 + (ci - 1)] = unsigned(e.indices.size());
         forTriangles(ci, cj, [&](const int* p, const int* q, const int* r) {
             int group = 0;
@@ -1817,6 +1883,7 @@ static void Build(Entry& e) {
         // colours change, which while the camera moves is 7-16 blocks a frame (0.17 ms each in
         // float): the cell and weights of each vertex are fixed by the mesh, so they are made here.
         const float x0 = e.bx * terrain_heights::Cell, z0 = e.bz * terrain_heights::Cell;
+        AllocPoint();
         e.colourNode.resize(e.vertices.size()); e.colourWeight.resize(e.vertices.size() * 4);
         for (size_t k = 0; k < e.vertices.size(); ++k) {
             const Vertex& v = e.vertices[k];
@@ -1874,6 +1941,7 @@ static void Build(Entry& e) {
             out[2] = (unsigned char)std::lround(255.f * (std::max)(0.f, 1.f - occl / 8.f));
         }
         static const int offset[4] = {0, 17, 1, 18};
+        AllocPoint();
         e.shape.resize(e.vertices.size());
         for (size_t k = 0; k < e.vertices.size(); ++k) {
             const int base = e.colourNode[k];
@@ -2008,6 +2076,7 @@ static void Build(Entry& e) {
             }
         }
         static const int offset[4] = {0, 17, 1, 18};
+        AllocPoint();
         e.rockField.resize(e.vertices.size());
         for (size_t k = 0; k < e.vertices.size(); ++k) {
             const int base = e.colourNode[k];
@@ -2028,6 +2097,7 @@ static void Build(Entry& e) {
         }
     }
     if (workerOn && FieldOn() && !field.empty()) {
+        AllocPoint();
         e.alpha.resize(e.vertices.size());
         for (size_t k = 0; k < e.vertices.size(); ++k) {
             const Vertex& v = e.vertices[k];
@@ -2050,6 +2120,31 @@ static void Build(Entry& e) {
             1000.0 * double(t1.QuadPart - t0.QuadPart) / double(freq.QuadPart));
         ReleaseSRWLockExclusive(&LogLock);
     }
+}
+// Builds a block's mesh on the game thread. False: memory was refused. A mesh the block had then stands, complete (its
+// replacement is built apart), else the block has none and the game's own terrain is drawn for it. Not tried again
+// before RefusedRetry frames, and only one such block a frame: a refused build can cost as much as a good one.
+static bool BuildNow(Entry& e) {
+    static LONG retried = -1;
+    if (e.retryAt) {
+        if (Frames < e.retryAt || retried == Frames) return false;
+        retried = Frames;
+    }
+    const bool had = !e.indices.empty();
+    Entry fresh;
+    fresh.block = e.block; fresh.bx = e.bx; fresh.bz = e.bz; fresh.lastUse = e.lastUse;
+    frame_trace::Timer timing(frame_trace::BuildMs);
+    try {
+        if (!had) Build(e);
+        else { Build(fresh); e = std::move(fresh); }
+    } catch (...) {
+        if (!had) e = std::move(fresh);   // half built: give its memory back
+        e.retryAt = Frames + RefusedRetry;
+        NoteRefused("block", e.bx, e.bz);
+        return false;
+    }
+    e.retryAt = 0;
+    return true;
 }
 static void ApplyMap(const Entry& e, Variant& w) {
     const float x0 = e.bx * terrain_heights::Cell, z0 = e.bz * terrain_heights::Cell;
@@ -2321,7 +2416,9 @@ static void Configure(const wchar_t* configuration) {
     workerFillAll = workerOn && GetPrivateProfileIntW(L"mesh", L"worker_fill_all", 0, configuration) != 0;
     workerFillMb = size_t((std::max)(8, (std::min)(1024, int(GetPrivateProfileIntW(L"mesh", L"worker_fill_mb", 64, configuration)))));
     if (workerFillAll) workerFill = (std::max)(16, cacheBlocks - 16);
-    cache.reserve(size_t(cacheBlocks));
+    failAllocEvery = LONG(GetPrivateProfileIntW(L"mesh", L"fail_alloc_every", 0, configuration));
+    failAllocUntil = LONG(GetPrivateProfileIntW(L"mesh", L"fail_alloc_until", 0, configuration));
+    try { cache.reserve(size_t(cacheBlocks)); } catch (...) { NoteRefused("cache", -1, -1); }   // it then grows as needed
     statsFrame = LONG(GetPrivateProfileIntW(L"mesh", L"stats_frame", 2000, configuration));
     holes = GetPrivateProfileIntW(L"mesh", L"holes", 0, configuration) != 0;
     compare = GetPrivateProfileIntW(L"mesh", L"compare", 0, configuration) != 0;
@@ -2595,6 +2692,7 @@ static bool VbReady(IDirect3DDevice7* d, const Variant& w, DWORD vCount) {
 // [mesh] variant_lean: the variant's vertex array again, as it was when its colours were last applied.
 static void EnsureVertices(const Entry& e, Variant& w) {
     if (!w.vertices.empty() || e.vertices.empty()) return;
+    AllocPoint();
     w.vertices.swap(spareVertices);
     w.vertices.assign(e.vertices.begin(), e.vertices.end());
     ApplyMap(e, w);
@@ -2646,7 +2744,8 @@ static bool DrawVariantVb(IDirect3DDevice7* d, Variant& w, DWORD vCount, const W
     }
     return true;
 }
-static bool Draw(IDirect3DDevice7* d, unsigned submission, DWORD fvf, const void* data, DWORD count, const WORD* indices, DWORD indexCount) {
+// Throws only before it has changed any device state, and only if memory is refused (Draw, below).
+static bool DrawBlock(IDirect3DDevice7* d, unsigned submission, DWORD fvf, const void* data, DWORD count, const WORD* indices, DWORD indexCount) {
     if (!reflection_pass::Active()) NoteCamera();
     if (settleRebuild > 0 && !settled) {
         if (settleFirst < 0) settleFirst = Frames;
@@ -2769,7 +2868,7 @@ static bool Draw(IDirect3DDevice7* d, unsigned submission, DWORD fvf, const void
     static thread_local std::vector<float> worldScratch, worldYScratch;
     static thread_local std::vector<unsigned char> unprojScratch, seenScratch, onNodeScratch;
     static thread_local std::vector<WORD> uniqueVerts;
-    if (worldScratch.size() < size_t(count) * 2) worldScratch.resize(size_t(count) * 2);
+    if (worldScratch.size() < size_t(count) * 2) { AllocPoint(); worldScratch.resize(size_t(count) * 2); }
     if (unprojScratch.size() < size_t(count)) unprojScratch.resize(size_t(count));
     memset(unprojScratch.data(), 0, size_t(count));
     if (compare) {
@@ -2845,7 +2944,13 @@ static bool Draw(IDirect3DDevice7* d, unsigned submission, DWORD fvf, const void
     // shore_continuous draws every near-shore cell by the mesh, so shore_fill has nothing left either: in the main
     // menu no draw reached the pre-mesh path, the sea floor and the sea's depth grid were never built, and the sea
     // plane showed as a mosaic of square blocks (10 Dec 2026). The mesh builds it then too.
-    if (!inlandOnly || !shoreFill || shoreFillNearOnly || shoreContinuous > 0.f) terrain_heights::BuildSeabed();
+    if (!inlandOnly || !shoreFill || shoreFillNearOnly || shoreContinuous > 0.f) {
+        static LONG retryAt = 0;
+        if (Frames >= retryAt) {
+            try { terrain_heights::BuildSeabed(); }
+            catch (...) { retryAt = Frames + RefusedRetry; NoteRefused("sea-floor", -1, -1); }   // not marked as built: the old one serves
+        }
+    }
     FillFlags();
     BuildShore();
     if (!statsDone && statsFrame > 0 && Frames >= statsFrame) LogStats();
@@ -2980,8 +3085,7 @@ static bool Draw(IDirect3DDevice7* d, unsigned submission, DWORD fvf, const void
         }
         e->block = block; e->bx = bx; e->bz = bz; e->version = 0;
     }
-    if (e->version != version || e->hash != hash) {
-        { frame_trace::Timer timing(frame_trace::BuildMs); Build(*e); }
+    if ((e->version != version || e->hash != hash) && BuildNow(*e)) {
         if (workerOn) InterlockedIncrement(&worker::syncBuilds);
         e->hash = hash;
         if (LogFile && builds <= 400) {
@@ -3003,7 +3107,7 @@ static bool Draw(IDirect3DDevice7* d, unsigned submission, DWORD fvf, const void
     }
     }
     e->lastUse = Frames;
-    if (e->indices.empty() || e->vertices.size() > 65535) { InterlockedIncrement(&refusedShape); InterlockedIncrement(&kept); CountFrame(count, indexCount, nullptr); return false; }
+    if (e->indices.empty() || e->vertices.size() > 65535) { if (e->retryAt) why = "memory"; InterlockedIncrement(&refusedShape); InterlockedIncrement(&kept); CountFrame(count, indexCount, nullptr); return false; }
     // The variant for this draw's texture mapping. Without a fit of its own a
     // draw takes the block's last variant of the same submission (pages are
     // pooled, so maps differ between blocks); else the game's geometry.
@@ -3035,7 +3139,8 @@ static bool Draw(IDirect3DDevice7* d, unsigned submission, DWORD fvf, const void
         }
         frame_trace::Timer timing(frame_trace::VariantMs);
         memcpy(w->map, map, sizeof(map)); w->pass = submission; w->texture = boundTexture;
-        w->vertices = e->vertices;
+        AllocPoint();
+        w->vertices = e->vertices;   // refused: made below or in EnsureVertices at a later draw
         ApplyMap(*e, *w);
         InterlockedIncrement(&variantsMade);
     }
@@ -3043,7 +3148,7 @@ static bool Draw(IDirect3DDevice7* d, unsigned submission, DWORD fvf, const void
     const size_t blockVertices = e->vertices.size();
     const bool diffuseUnused = e->colourNode.size() == blockVertices && e->colourWeight.size() == blockVertices * 4 &&
         e->shape.size() == blockVertices && (terrain_heights::seabedDepth > 0 || FieldOn());
-    bool coloursChanged = false;
+    bool coloursChanged = w->coloursDue;
     for (int k = 0; k < 289; ++k) if (nodeSeen[k]) {
         if (!w->known[k] || ((w->node[k][1] ^ nodeColour[k][1]) & 0xff000000u) != 0 || (!diffuseUnused && w->node[k][0] != nodeColour[k][0])) {
             w->node[k][0] = nodeColour[k][0]; w->node[k][1] = nodeColour[k][1]; w->known[k] = 1; coloursChanged = true;
@@ -3054,9 +3159,16 @@ static bool Draw(IDirect3DDevice7* d, unsigned submission, DWORD fvf, const void
     }
     if (coloursChanged) {
         frame_trace::Timer timing(frame_trace::ColourMs);
-        if (w->vertices.empty()) { w->vertices.swap(spareVertices); w->vertices.assign(e->vertices.begin(), e->vertices.end()); ApplyMap(*e, *w); }
-        ApplyColours(*e, *w);
-        memcpy(w->applied, w->node, sizeof(w->applied)); memcpy(w->appliedKnown, w->known, sizeof(w->appliedKnown)); w->coloured = true;
+        w->coloursDue = true;
+        try {
+            if (w->vertices.empty()) { AllocPoint(); w->vertices.swap(spareVertices); w->vertices.assign(e->vertices.begin(), e->vertices.end()); ApplyMap(*e, *w); }
+            ApplyColours(*e, *w);
+            memcpy(w->applied, w->node, sizeof(w->applied)); memcpy(w->appliedKnown, w->known, sizeof(w->appliedKnown)); w->coloured = true;
+            w->coloursDue = false;
+        } catch (...) {
+            if (!VbReady(d, *w, DWORD(blockVertices))) throw;
+            NoteRefused("colours", bx, bz);   // the buffer still holds the mesh with its last colours
+        }
     }
 
     if (compare) {
@@ -3333,6 +3445,7 @@ static bool Draw(IDirect3DDevice7* d, unsigned submission, DWORD fvf, const void
                 while (cell < 256 && covered[cell]) ++cell;
                 total += size_t(e->cellStart[cell] - e->cellStart[start]);
             }
+            AllocPoint();
             w->cachedDrawn.resize(total);
             if (total) {
                 WORD* dst = w->cachedDrawn.data();
@@ -3370,7 +3483,8 @@ static bool Draw(IDirect3DDevice7* d, unsigned submission, DWORD fvf, const void
     d->SetRenderState(D3DRENDERSTATE_LIGHTING, FALSE);
     d->SetRenderState(D3DRENDERSTATE_CULLMODE, D3DCULL_NONE);
     HRESULT hr = S_OK;
-    if (!diag_hide::On(4)) {
+    bool refused = false;   // memory: the state is put back first
+    if (!diag_hide::On(4)) try {
         const DWORD vCount = DWORD(e->vertices.size());
         if (!VbReady(d, *w, vCount)) { frame_trace::Timer timing(frame_trace::ColourMs); EnsureVertices(*e, *w); }
         if (DrawVariantVb(d, *w, vCount, drawnPtr, drawnCount, hr)) {
@@ -3380,16 +3494,30 @@ static bool Draw(IDirect3DDevice7* d, unsigned submission, DWORD fvf, const void
             hr = reinterpret_cast<IndexedFn>(OriginalTable[26])(d, D3DPT_TRIANGLELIST, Fvf, w->vertices.data(), DWORD(w->vertices.size()),
                 const_cast<WORD*>(drawnPtr), drawnCount, 0);
         }
-    }
+    } catch (...) { refused = true; }
     d->SetRenderState(D3DRENDERSTATE_CULLMODE, cull);
     d->SetRenderState(D3DRENDERSTATE_LIGHTING, lighting);
     d->SetTransform(D3DTRANSFORMSTATE_WORLD, &world0); d->SetTransform(D3DTRANSFORMSTATE_VIEW, &view);
     reinterpret_cast<TransformFn>(OriginalTable[11])(d, D3DTRANSFORMSTATE_PROJECTION, &projection);
-    if (FAILED(hr)) { InterlockedIncrement(&kept); return false; }
-    if (ground_cover::enabled && !diag_hide::On(4)) ground_cover::Collect(d, *e, *w, covered, cpu);
+    if (refused) { why = "memory"; NoteRefused("vertices", bx, bz); }
+    if (refused || FAILED(hr)) { InterlockedIncrement(&kept); return false; }
+    if (ground_cover::enabled && !diag_hide::On(4)) {
+        try { ground_cover::Collect(d, *e, *w, covered, cpu); }
+        catch (...) {   // the ground is drawn: only plants are missing. A patch cut short must not be read again.
+            for (auto& patch : ground_cover::patches) if (patch.block == e->block) patch.block = nullptr;
+            NoteRefused("ground-cover", bx, bz);
+        }
+    }
     why = fitted ? "mesh" : "mesh-cached-fit";
     InterlockedIncrement(&replaced);
     CountFrame(count, indexCount, e, size_t(drawnCount) / 3);
     return true;
+}
+static bool Draw(IDirect3DDevice7* d, unsigned submission, DWORD fvf, const void* data, DWORD count, const WORD* indices, DWORD indexCount) {
+    try { return DrawBlock(d, submission, fvf, data, count, indices, indexCount); }
+    catch (...) {   // memory refused: this draw stays the game's own terrain
+        why = "memory"; NoteRefused("draw", -1, -1); InterlockedIncrement(&kept); CountFrame(count, indexCount, nullptr);
+        return false;
+    }
 }
 } // namespace terrain_mesh

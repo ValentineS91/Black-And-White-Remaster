@@ -49,6 +49,7 @@ namespace ReturnToEden
                     text += "\r\nSome referenced creature files are missing from this backup.";
             }
             if (plan.CoverageNotice.Length != 0) text += "\r\n\r\n" + plan.CoverageNotice;
+            if (plan.AbsentNotice.Length != 0) text += "\r\n\r\n" + plan.AbsentNotice;
             return text + "\r\n\r\nThe launcher will back up your current progress first. " +
                 "Other save files and unrelated profiles will stay in place.";
         }
@@ -58,7 +59,8 @@ namespace ReturnToEden
             return "Restored " + Count(result.RestoredFiles, "save file") + ", " +
                 Count(result.RestoredProfiles, "offline profile") + " and " +
                 Count(result.RestoredCreatures, "creature file") +
-                ".\r\n\r\nBackup made before restoring\r\n" + result.CurrentBackup;
+                ".\r\n\r\nSafety copy made before restoring\r\n" + result.CurrentBackup +
+                (result.SafetyNotice.Length == 0 ? "" : "\r\n\r\n" + result.SafetyNotice);
         }
     }
 }

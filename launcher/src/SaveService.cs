@@ -13,11 +13,22 @@ namespace ReturnToEden
         internal readonly string[] Files;
         internal readonly ProfileState Profiles;
         internal readonly Dictionary<string, string> Digests;
+        // Set by Preflight: creature files that the current profiles name but this installation does not have.
+        internal string[] AbsentHere = new string[0];
         internal RestorePlan(string folder, string boundary, string[] files, ProfileState profiles = null, Dictionary<string, string> digests = null)
         { Folder = folder; StageBoundary = boundary; Files = files; Profiles = profiles; Digests = digests; }
         internal string CoverageNotice { get { return Profiles == null ?
             "This older backup contains files only. It cannot recreate profile metadata or creature data on a new user or PC." :
             Profiles.MissingSaveMetadata(Files) ? "Some saved profile folders have no registered metadata in this backup. Those profiles may need their original metadata." : ""; } }
+        // Shown before the player confirms, because the safety copy cannot be complete in this case.
+        internal string AbsentNotice { get {
+            if (AbsentHere.Length == 0) return "";
+            bool supplied = !AbsentHere.Except(Profiles.CreatureFiles, StringComparer.OrdinalIgnoreCase).Any();
+            return (supplied ? "Your creature is not in this copy of the game yet. This backup will bring it in." :
+                "One of your profiles has a creature that is not in this copy of the game or in this backup. That profile will stay as it is.") +
+                Environment.NewLine + "The safety copy made first will not include it, so Restore Backup cannot use that copy later. " +
+                "If you have played since making this backup, choose Cancel and make a new one where you last played.";
+        } }
         public void Dispose()
         {
             if (!Directory.Exists(Folder)) return;
@@ -35,6 +46,10 @@ namespace ReturnToEden
         internal string CurrentBackup;
         internal int RestoredFiles;
         internal int RestoredProfiles, RestoredCreatures;
+        internal string[] AbsentHere = new string[0];
+        internal string SafetyNotice { get { return AbsentHere.Length == 0 ? "" :
+            "The safety copy holds your earlier worlds and profile, but not the creature, because it was not in this copy of the game. " +
+            "Keep it. Restore Backup cannot use it."; } }
     }
 
     internal static class SaveService
@@ -234,9 +249,23 @@ namespace ReturnToEden
             } catch { plan.Dispose(); throw; }
         }
 
+        // Worlds and profiles belong to the Windows account, but creature files belong to one installation.
+        // List the ones a profile names that are missing from the state and do not exist in this installation.
+        // RejectLink refuses paths whose attributes cannot be read, so an unreadable file never counts as absent.
+        static string[] NotInstalled(ProfileState state, string game)
+        {
+            string root = CreatureRoot(game); LauncherPaths.RejectLink(root);
+            return state.ReferencedCreatures().Except(state.CreatureFiles, StringComparer.OrdinalIgnoreCase).Where(name => {
+                string path = LauncherPaths.Child(root, name); LauncherPaths.RejectLink(path);
+                return !File.Exists(path) && !Directory.Exists(path);
+            }).OrderBy(name => name, StringComparer.Ordinal).ToArray();
+        }
         // Stage remains available for inspecting older and incomplete backups.
         // Decide whether the archive can restore its own profile state independently.
         internal static string CoverageProblem(RestorePlan plan)
+        { return CopyProblem(plan, new string[0]); }
+        // A safety copy may also lack files that this installation never had. Any other gap is a problem.
+        static string CopyProblem(RestorePlan plan, string[] absentHere)
         {
             ProfileState state = plan.Profiles;
             if (state == null) return ""; // Legacy files-only restore never merges profile data.
@@ -245,7 +274,8 @@ namespace ReturnToEden
             if (state.Current != null && ProfileState.WideString(state.Current.Bytes, 48).Length > 0 &&
                 ProfileState.SelectedKey(state.Profiles.Select(p => p.Key), state.Current) == null)
                 return "The selected profile is missing from this backup.";
-            if (!state.ReferencedCreatures().SetEquals(state.CreatureFiles))
+            HashSet<string> expected = state.ReferencedCreatures(); expected.ExceptWith(absentHere);
+            if (!expected.SetEquals(state.CreatureFiles))
                 return "A creature's mind or physique is missing from this backup.";
             foreach (string name in state.CreatureFiles) {
                 string path = LauncherPaths.Child(plan.Folder, (ProfileState.Creatures + name).Replace('/', '\\'));
@@ -284,25 +314,32 @@ namespace ReturnToEden
             Conflicts(plan, saves);
             if (plan.Digests != null) foreach (KeyValuePair<string, string> file in plan.Digests)
                 if (Digest(LauncherPaths.Child(plan.Folder, file.Key.Replace('/', '\\'))) != file.Value)
-                    throw new InvalidDataException("The staged backup changed after validation. Choose the backup again.");
+                    throw new InvalidDataException("The backup file changed while it was being checked, so nothing was restored. Choose the backup again.");
             if (plan.Profiles == null) return;
             if (profiles == null || game == null) throw new InvalidDataException("This backup requires offline profile and creature restoration support.");
             plan.Profiles.Validate(plan.Files);
             string issue = CoverageProblem(plan);
-            if (issue.Length != 0)
-                throw new InvalidDataException(issue + " Choose a complete backup from the installation where you last played.");
+            if (issue.Length != 0) {
+                string[] missing = plan.Profiles.ReferencedCreatures().Except(plan.Profiles.CreatureFiles, StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(name => name, StringComparer.Ordinal).ToArray();
+                throw new InvalidDataException("This backup is incomplete and cannot be restored. Nothing was changed. " + issue +
+                    (missing.Length == 0 ? "" : " Missing: " + String.Join(", ", missing) + ".") +
+                    Environment.NewLine + Environment.NewLine + FreshBackup);
+            }
             string[] currentFiles = FilesUnder(saves).Select(f => Relative(saves, f)).ToArray();
             ProfileState current = ProfileState.Capture(profiles, currentFiles);
             HashSet<string> covered = new HashSet<string>(current.Profiles.Select(p => p.Key), StringComparer.OrdinalIgnoreCase);
             string[] existing = profiles.Keys();
             foreach (ProfileData incoming in plan.Profiles.Profiles) {
                 if (existing.Contains(incoming.Key, StringComparer.OrdinalIgnoreCase) && !covered.Contains(incoming.Key))
-                    throw new InvalidDataException("An existing profile has no save folder and is not selected. Select it in the game before replacing its metadata, so it can be safely backed up.");
+                    throw new InvalidDataException("You already have a profile from this backup, but it has no saved worlds and is not selected, so the launcher cannot copy it first. " +
+                        "Nothing was changed. Select that profile in the game, exit, then try again.");
                 // Merge retains absent registry values. Never inherit a different world's creature.
                 if (!incoming.Values.Any(v => v.Name == "file") &&
                     current.Profiles.Any(p => String.Equals(p.Key, incoming.Key, StringComparison.OrdinalIgnoreCase) &&
                         p.Values.Any(v => v.Name == "file")))
-                    throw new InvalidDataException("This backup has no creature for a profile that now has one. Restore to a fresh profile on a separate Windows account.");
+                    throw new InvalidDataException("This backup was made before your profile had a creature. Restoring it would mix the two, so nothing was changed. " +
+                        "It can still be restored on a separate Windows account.");
             }
             string root = CreatureRoot(game); LauncherPaths.RejectLink(root);
             HashSet<string> currentCreatures = current.ReferencedCreatures();
@@ -310,7 +347,8 @@ namespace ReturnToEden
                 string target = LauncherPaths.Child(root, name); LauncherPaths.RejectLink(target);
                 if (Directory.Exists(target)) throw new InvalidDataException("A creature file conflicts with a current directory.");
                 if (File.Exists(target) && !currentCreatures.Contains(name))
-                    throw new InvalidDataException("A creature filename conflicts with data outside the current profile backup. Preserve that data before restoring.");
+                    throw new InvalidDataException("This copy of the game already has a creature file named " + name + " that your current profile does not use, so it would not be in the safety copy. " +
+                        "Nothing was changed. Move that file somewhere safe, then try again.");
             }
             HashSet<string> changed = new HashSet<string>(plan.Profiles.Profiles.Select(p => p.Key), StringComparer.OrdinalIgnoreCase);
             foreach (string key in existing.Where(k => !changed.Contains(k))) {
@@ -318,9 +356,22 @@ namespace ReturnToEden
                 if (other == null) continue;
                 ProfileState unrelated = new ProfileState(); unrelated.Profiles.Add(other);
                 if (unrelated.ReferencedCreatures().Intersect(plan.Profiles.CreatureFiles, StringComparer.OrdinalIgnoreCase).Any())
-                    throw new InvalidDataException("A creature filename is shared by an unrelated profile. Restore was refused to preserve that profile.");
+                    throw new InvalidDataException("Another profile on this Windows account uses the same creature file as this backup. Nothing was changed, to protect that profile.");
             }
+            // Replacing the profile would drop the only link to a creature that this launcher cannot copy.
+            string[] absent = NotInstalled(current, game);
+            foreach (ProfileData mine in current.Profiles) {
+                string creature = ProfileState.CreatureOf(mine);
+                ProfileData incoming = plan.Profiles.Profiles.FirstOrDefault(p => String.Equals(p.Key, mine.Key, StringComparison.OrdinalIgnoreCase));
+                if (creature == null || incoming == null || String.Equals(creature, ProfileState.CreatureOf(incoming), StringComparison.OrdinalIgnoreCase)) continue;
+                if (absent.Contains(creature, StringComparer.OrdinalIgnoreCase) || absent.Contains("Physique" + creature, StringComparer.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Your profile now has a different creature from the one in this backup, and that creature (" +
+                        creature + ") is not complete in this copy of the game. Restoring would lose track of it, so nothing was changed." +
+                        Environment.NewLine + Environment.NewLine + FreshBackup);
+            }
+            plan.AbsentHere = absent;
         }
+        const string FreshBackup = "Open the copy of the game where you last played, choose Back Up Saves, then restore that new backup here.";
         // Compare with the reopened safety ZIP, not timestamps or the incoming backup.
         static bool CheckTarget(RestorePlan safety, string relative, string target)
         {
@@ -328,7 +379,7 @@ namespace ReturnToEden
             string expected;
             bool existed = safety.Digests.TryGetValue(relative, out expected);
             if (Directory.Exists(target) || File.Exists(target) != existed || (existed && Digest(target) != expected))
-                throw new IOException("Progress changed after the safety backup. Preserve the current files and make a new backup before retrying.");
+                throw new IOException("Your saves or creature changed while the launcher was restoring. Close the game, let any file syncing finish, then make a new backup before trying again.");
             return existed;
         }
         static void CheckProfiles(RestorePlan safety, ProfileState incoming, IProfileStore profiles)
@@ -338,7 +389,7 @@ namespace ReturnToEden
             if (!live.Serialize(safety.Files).SequenceEqual(safety.Profiles.Serialize(safety.Files)) ||
                 incoming.Profiles.Any(p => !live.Profiles.Any(q => String.Equals(p.Key, q.Key, StringComparison.OrdinalIgnoreCase))
                     && profiles.Read(p.Key) != null))
-                throw new IOException("Profile data changed after the safety backup. Preserve the current profile before retrying.");
+                throw new IOException("Your profile changed while the launcher was restoring. Close the game and make a new backup before trying again.");
         }
         static void CopyStaged(RestorePlan plan, RestorePlan safety, string relative, string target)
         {
@@ -361,20 +412,25 @@ namespace ReturnToEden
             string current = Backup(saves, backups, game, profiles, gameRunning, true);
             // Reopen the actual ZIP before touching any current save or profile.
             using (RestorePlan safety = Stage(current, plan.StageBoundary, gameRunning)) {
-                string issue = CoverageProblem(safety);
+                // A new installation has no copy of the creature to protect. The archive still shows that it is absent.
+                // A file that was here at the first check and has gone since is a change, not a gap.
+                string[] absent = plan.Profiles == null ? new string[0] :
+                    NotInstalled(safety.Profiles, game).Intersect(plan.AbsentHere, StringComparer.OrdinalIgnoreCase).ToArray();
+                string issue = CopyProblem(safety, absent);
                 if (issue.Length != 0 && (plan.Profiles != null || Conflicts(plan, saves) != 0))
-                    throw new InvalidDataException("Restore stopped before changing your progress. The safety copy is incomplete. " +
-                        issue + " Check the installation where you last played. The copy is here:" + Environment.NewLine + current);
+                    throw new InvalidDataException("Nothing was changed. The launcher copies your current progress before restoring, and that copy is incomplete. " +
+                        issue.Replace("this backup", "that copy") + " Check the copy of the game where you last played." +
+                        Environment.NewLine + Environment.NewLine + "The incomplete copy is here:" + Environment.NewLine + current);
                 Preflight(plan, saves, game, profiles);
                 // Fail before writing even the first file if any destination has changed.
                 foreach (string relative in plan.Files)
                     CheckTarget(safety, relative, LauncherPaths.Child(saves, relative.Replace('/', '\\')));
                 if (plan.Profiles != null) {
-                    foreach (string name in plan.Profiles.CreatureFiles)
+                    foreach (string name in plan.Profiles.CreatureFiles.Union(absent, StringComparer.OrdinalIgnoreCase))
                         CheckTarget(safety, ProfileState.Creatures + name, LauncherPaths.Child(CreatureRoot(game), name));
                     CheckProfiles(safety, plan.Profiles, profiles);
                 }
-                RestoreResult result = new RestoreResult { CurrentBackup = current };
+                RestoreResult result = new RestoreResult { CurrentBackup = current, AbsentHere = absent };
                 try {
                     foreach (string relative in plan.Files) {
                         if (gameRunning()) throw new InvalidOperationException("The game started during restore.");
@@ -393,8 +449,9 @@ namespace ReturnToEden
                     // Files absent from the selected backup are intentionally retained.
                     return result;
                 } catch (Exception error) {
-                    throw new IOException("Restore stopped after " + result.RestoredFiles +
-                        " files. Your previous saves are backed up here:" + Environment.NewLine + current, error);
+                    throw new IOException("The restore stopped before it finished. " + error.Message + Environment.NewLine + Environment.NewLine +
+                        "Before playing, run Restore Backup again. Your earlier progress is saved here:" + Environment.NewLine + current +
+                        (result.AbsentHere.Length == 0 ? "" : Environment.NewLine + Environment.NewLine + result.SafetyNotice), error);
                 }
             }
         }

@@ -28,6 +28,8 @@
 // The folder holds <name>.bwsky files (tools/sky/sky_hires.py --bwsky): "BWSKY001", width, height, source width,
 // source height, the source's 16-bit texels as in its .555, then width x height BGRA. Each file is matched to the
 // game's loaded picture by those source texels, so no names, lands or alignments are written into the bridge.
+// "BWSKY002" (30 Dec 2026, the public package) is the same without the source's texels: they are read from the player's
+// own Data\WeatherSystem\<name>.555, so no original picture is handed out. A missing or odd .555: that picture stays the game's.
 // Files are read on a worker thread when their layer is first drawn (all three times of that layer) and kept in memory
 // (16 MB each at 2048 px); those unused for hires_idle frames are freed while more than hires_keep are held. Empty = off
 // (old behaviour exactly).
@@ -57,6 +59,7 @@ static int On() {
 struct Source {
     std::wstring path;
     int w = 0, h = 0, sw = 0, sh = 0;
+    __int64 pixelsAt = 0;                // where the high-resolution pixels start in the file
     std::vector<WORD> original;          // the source's .555 texels
     int gameIndex = -1;                  // which of the game's nine images it is
     volatile LONG state = 0;             // 0 not loaded, 1 loading, 2 in memory (pixels), -1 failed
@@ -72,6 +75,26 @@ static volatile LONG uploads = 0, blends = 0, draws = 0, fallbacks = 0, misfits 
 static double uploadMs = 0.0, loadMs = 0.0, checkMs = 0.0, blendMs = 0.0;
 static float lastFit = -1.f, lastWeight = -1.f;
 static int lastLayer = -1;
+static std::wstring GameFile(const std::wstring& rel) {   // a path in the folder of the exe; empty if unknown
+    wchar_t exe[MAX_PATH] = {};
+    const DWORD got = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    wchar_t* slash = got && got < MAX_PATH ? wcsrchr(exe, L'\\') : nullptr;
+    if (!slash) return std::wstring();
+    slash[1] = 0;
+    return exe + rel;
+}
+static bool PlayersPicture(const wchar_t* name, std::vector<WORD>& texels) {   // <name>.bwsky -> <name>.555: 16 header bytes, then the texels
+    std::wstring stem = name;
+    const size_t dot = stem.rfind(L'.');
+    if (dot != std::wstring::npos) stem.resize(dot);
+    const std::wstring path = GameFile(L"Data\\WeatherSystem\\" + stem + L".555");
+    FILE* f = nullptr;
+    if (path.empty() || _wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return false;
+    const bool ok = fseek(f, 0, SEEK_END) == 0 && ftell(f) == long(16 + texels.size() * 2) && fseek(f, 16, SEEK_SET) == 0 &&
+        fread(texels.data(), 2, texels.size(), f) == texels.size();
+    fclose(f);
+    return ok;
+}
 static void Scan() {
     scanned = true;
     WIN32_FIND_DATAW fd = {};
@@ -83,12 +106,16 @@ static void Scan() {
         FILE* file = nullptr;
         if (_wfopen_s(&file, s.path.c_str(), L"rb") != 0 || !file) continue;
         char magic[8] = {}; DWORD head[4] = {};
-        if (fread(magic, 1, 8, file) == 8 && !memcmp(magic, "BWSKY001", 8) && fread(head, 4, 4, file) == 4 &&
+        if (fread(magic, 1, 8, file) == 8 && (!memcmp(magic, "BWSKY001", 8) || !memcmp(magic, "BWSKY002", 8)) && fread(head, 4, 4, file) == 4 &&
             head[0] >= 16 && head[1] >= 16 && head[0] <= 8192 && head[1] <= 8192 && head[2] && head[3] && head[2] <= 1024 && head[3] <= 1024) {
             s.w = int(head[0]); s.h = int(head[1]); s.sw = int(head[2]); s.sh = int(head[3]);
             if (s.w > maxSide || s.h > maxSide) { InterlockedIncrement(&refused); fclose(file); continue; }
             s.original.resize(size_t(s.sw) * s.sh);
-            if (fread(s.original.data(), 2, s.original.size(), file) == s.original.size()) sources.push_back(std::move(s));
+            s.pixelsAt = 24;
+            if (magic[7] == '1') s.pixelsAt += __int64(s.original.size()) * 2;
+            if (magic[7] == '1' ? fread(s.original.data(), 2, s.original.size(), file) == s.original.size() : PlayersPicture(fd.cFileName, s.original))
+                sources.push_back(std::move(s));
+            else InterlockedIncrement(&loadFails);
         }
         fclose(file);
     } while (FindNextFileW(f, &fd));
@@ -145,7 +172,7 @@ static DWORD WINAPI LoadThread(void* parameter) {
     std::vector<DWORD> pixels;
     try { pixels.resize(size_t(s.w) * s.h); } catch (...) { pixels.clear(); }
     if (!pixels.empty() && _wfopen_s(&file, s.path.c_str(), L"rb") == 0 && file) {
-        if (_fseeki64(file, 24 + __int64(s.sw) * s.sh * 2, SEEK_SET) == 0) ok = fread(pixels.data(), 4, pixels.size(), file) == pixels.size();
+        if (_fseeki64(file, s.pixelsAt, SEEK_SET) == 0) ok = fread(pixels.data(), 4, pixels.size(), file) == pixels.size();
         fclose(file);
     }
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);

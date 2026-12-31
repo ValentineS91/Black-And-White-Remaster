@@ -7,6 +7,8 @@
 // Decodes H.264/AAC MP4s in GPU VRAM via Windows Media Foundation (IMFMediaEngine + IMFDXGIDeviceManager)
 // onto a Per-Monitor-V2 DPI-aware borderless D3D11 DXGI flip-model swapchain (B8G8R8A8_UNORM),
 // keeping 4K frames out of 32-bit process RAM and out of the D3D7->dxwrapper->Remix path.
+//
+// An intro film without sound (the public package) gets the 2001 music from the player's own game: IntroMusic.inc.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -20,15 +22,24 @@
 #include <mfidl.h>
 #include <mfmediaengine.h>
 #include <mferror.h>
+#include <mftransform.h>
+#include <mmsystem.h>
+#include <mmreg.h>
+#include <wmcodecdsp.h>
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
 #include <cstdlib>
 #include <cwchar>
 #include <share.h>
+#include <vector>
 
 namespace bw_movies {
 namespace {
+
+#include "IntroMusic.inc"
 
 constexpr DWORD kStartupPumpCall = 0x00641D7E;   // E8 7D D0 19 00 -> call 0x007DEE00
 constexpr DWORD kStartupPumpTarget = 0x007DEE00;
@@ -62,6 +73,7 @@ struct Config {
     wchar_t logoPath[MAX_PATH] = {};
     wchar_t preIntroPath[MAX_PATH] = {};
     wchar_t introPath[MAX_PATH] = {};
+    wchar_t introMusicPath[MAX_PATH] = {};   // [movies] intro_music: played with an intro film that has no sound of its own
     wchar_t dumpFrameDir[MAX_PATH] = {};
 };
 
@@ -661,6 +673,20 @@ DWORD WINAPI PlaybackThreadProc(LPVOID param) {
         DWORD framesTransferred = 0;
         bool dumped = false;
 
+        intro_music::Player music;
+        bool musicReady = false;
+        if (!engine->HasAudio() && _wcsicmp(filePath, g_cfg.introPath) == 0 && g_cfg.introMusicPath[0]) {
+            const DWORD t = GetTickCount();
+            musicReady = music.Load(g_cfg.introMusicPath);
+            Log("clip %d: no sound in the film; music from %ls: %s (decode=0x%08lX, device=%u, %lu ms of sound, %lu ms)",
+                idx, g_cfg.introMusicPath, musicReady ? "ready" : "not available, playing silently", static_cast<unsigned long>(music.decoded),
+                music.opened, static_cast<unsigned long>(music.Milliseconds()), GetTickCount() - t);
+        }
+        bool musicStarted = false;
+        int musicResyncs = 0;
+        double worstDrift = 0.0;
+        DWORD lastSync = 0;
+
         while (!notify->ended && !notify->failed && !winState.skipClip && !winState.abortAll) {
             MSG msg = {};
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -696,6 +722,17 @@ DWORD WINAPI PlaybackThreadProc(LPVOID param) {
                     const HRESULT hrXfer = engine->TransferVideoFrame(backBuf, &srcRect, &dstRect, &blackBorder);
                     if (SUCCEEDED(hrXfer)) {
                         ++framesTransferred;
+                        // Start with the first picture, then keep the two clocks together (checked twice a second).
+                        if (musicReady && (!musicStarted || GetTickCount() - lastSync >= 500)) {
+                            const double film = engine->GetCurrentTime(), at = musicStarted ? music.Position() : -1.0;
+                            lastSync = GetTickCount();
+                            if (!musicStarted) { music.PlayFrom(film); musicStarted = true; }
+                            else if (at >= 0.0) {
+                                const double drift = at - film;
+                                if (std::fabs(drift) > std::fabs(worstDrift)) worstDrift = drift;
+                                if (std::fabs(drift) > 0.15 && musicResyncs < 8) { ++musicResyncs; music.PlayFrom(film); }
+                            }
+                        }
                         if (!dumped && g_cfg.dumpFrameMs > 0 && g_cfg.dumpFrameDir[0] &&
                             elapsed >= static_cast<DWORD>(g_cfg.dumpFrameMs)) {
                             wchar_t dumpPath[MAX_PATH] = {};
@@ -715,6 +752,8 @@ DWORD WINAPI PlaybackThreadProc(LPVOID param) {
 
         Log("clip %d: done (ended=%ld skipped=%ld failed=%ld frames=%lu)",
             idx, notify->ended, winState.skipClip, notify->failed, static_cast<unsigned long>(framesTransferred));
+        if (musicStarted) Log("clip %d: music reached %.3f s, film %.3f s, largest difference %.3f s, %d resyncs",
+            idx, music.Position(), engine->GetCurrentTime(), worstDrift, musicResyncs);
 
         ClearSwapChainBlack(d3dDev, d3dCtx, swapChain);
         engine->Pause();
@@ -904,11 +943,14 @@ extern "C" void BWMovieInstall() {
     GetPrivateProfileStringW(L"movies", L"logo", L"Data\\Movies4K\\logo_rtx_4k.mp4", rawLogo, MAX_PATH, iniPath);
     GetPrivateProfileStringW(L"movies", L"pre_intro", L"", rawPre, MAX_PATH, iniPath);
     GetPrivateProfileStringW(L"movies", L"intro", L"Data\\Movies4K\\INTRO_rtx_4k.mp4", rawIntro, MAX_PATH, iniPath);
+    wchar_t rawMusic[MAX_PATH] = {};
+    GetPrivateProfileStringW(L"movies", L"intro_music", L"Audio\\Music\\Intro\\intro.sad", rawMusic, MAX_PATH, iniPath);
     GetPrivateProfileStringW(L"movies", L"dump_frame_dir", L"", g_cfg.dumpFrameDir, MAX_PATH, iniPath);
 
     ResolvePath(rawLogo, g_cfg.logoPath);
     ResolvePath(rawPre, g_cfg.preIntroPath);
     ResolvePath(rawIntro, g_cfg.introPath);
+    ResolvePath(rawMusic, g_cfg.introMusicPath);
 
     if (!g_cfg.enabled) {
         Log("disabled via render-bridge.ini [movies] enabled=0");

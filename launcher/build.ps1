@@ -68,7 +68,7 @@ $argsList = @(
 
 $icon = Join-Path $dest 'launcher.ico'
 & (Join-Path $PSScriptRoot 'New-LauncherIcon.ps1') -Path $icon
-& $csc '/define:REMASTER_ICON,STANDARD_TERRAIN_DEFAULT' "/win32icon:$icon" @argsList
+& $csc '/define:REMASTER_ICON' "/win32icon:$icon" @argsList
 if ($LASTEXITCODE -ne 0) { throw "Launcher compilation failed ($LASTEXITCODE)" }
 
 $fixtures = Join-Path $dest 'fixtures'

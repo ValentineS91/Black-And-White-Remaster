@@ -21,6 +21,8 @@
 // EnsureField) take it exclusively. Only with [mesh] inland_only=1 (whose
 // heights need no sea floor); otherwise the old path. 0 = off (old).
 // (workerOn, workerRing, onWorker and fieldLock are declared at the top of TerrainMesh.inc.)
+// Refused memory (29 Dec 2026): a build or a finished entry that finds no memory is dropped as if it had never been
+// asked for; the game thread then pauses all work ahead of need (Relieve). See NoteRefused in TerrainMesh.inc.
 namespace worker {
 // Game thread only. Preserve already validated epochs outside the edited
 // 16-cell block plus 32 nodes of padding (shape halo 8, blur <= 8, cubic
@@ -57,6 +59,10 @@ static unsigned char drawnNow[32 * 32], drawnLast[32 * 32];
 static bool discardBusy = false;
 static LONG scanVersion = 0;
 static int fillStable = 0, fillCursor = 0;
+// Refused memory (game thread; refusedCount is written by both).
+static LONG refusedSeen = 0, pausedUntil = 0;
+static bool fillStopped = false;   // for the rest of this land
+static bool Paused() { return refusedCount != refusedSeen || Frames < pausedUntil; }
 static void CheckLand() {
     if (!workerFill) return;
     using namespace terrain_heights;
@@ -81,10 +87,12 @@ static void CheckLand() {
     cache.clear();
     memset(drawnLast, 0, sizeof(drawnLast));
     fillStable = fillCursor = 0;
+    fillStopped = false;
 }
 
 static DWORD WINAPI Main(void*) {
     onWorker = true;
+    memory_reserve::optional = true;   // a refusal is dealt with below: the emergency reserve is for code that cannot
     for (;;) {
         AcquireSRWLockExclusive(&lock);
         while (jobs.empty()) SleepConditionVariableSRW(&wake, &lock, INFINITE, 0);
@@ -94,11 +102,13 @@ static DWORD WINAPI Main(void*) {
         ReleaseSRWLockExclusive(&lock);
         Entry e;
         e.block = job.block; e.bx = job.bx; e.bz = job.bz;
+        bool refused = false;   // memory
         AcquireSRWLockShared(&fieldLock);
         fillInput = job.input;
-        Build(e);
+        try { Build(e); } catch (...) { refused = true; }
         fillInput = nullptr;
         ReleaseSRWLockShared(&fieldLock);
+        if (refused) e = Entry();   // half built: give its memory back before anything else
         e.fillOnly = job.input != nullptr;
         e.fillEpoch = job.epoch;
         e.version = job.version; e.hash = job.hash; e.lastUse = 0;
@@ -106,12 +116,15 @@ static DWORD WINAPI Main(void*) {
         if (discardBusy) {
             discardBusy = false;
             InterlockedIncrement(&dropped);
-        } else {
-            done.push_back(std::move(e));
+        } else if (!refused) {
+            try { AllocPoint(); done.push_back(std::move(e)); } catch (...) { refused = true; }
         }
+        // The rest of the list would fare no better; what is still wanted after the pause is asked for again.
+        if (refused) jobs.clear();
         busyBx = busyBz = -1;
         ReleaseSRWLockExclusive(&lock);
-        InterlockedIncrement(&built);
+        if (refused) NoteRefused("worker", job.bx, job.bz);
+        else InterlockedIncrement(&built);
     }
 }
 // Under lock: a job, a build or a finished entry for this block exists.
@@ -121,7 +134,19 @@ static bool PendingLocked(int bx, int bz) {
     for (const Entry& e : done) if (e.bx == bx && e.bz == bz) return true;
     return false;
 }
+// Under lock: a job in its place, nearest first. False: memory was refused.
+static bool InsertLocked(const Job& job) {
+    try {
+        AllocPoint();
+        auto at = jobs.begin();
+        while (at != jobs.end() && at->distance <= job.distance) ++at;
+        jobs.insert(at, job);
+    } catch (...) { return false; }
+    WakeConditionVariable(&wake);
+    return true;
+}
 static void Queue(const void* block, int bx, int bz, LONG version, DWORD hash) {
+    if (Paused()) return;
     if (!thread) {
         thread = CreateThread(nullptr, 0, &Main, nullptr, 0, nullptr);
         if (!thread) { workerOn = false; return; }
@@ -129,13 +154,9 @@ static void Queue(const void* block, int bx, int bz, LONG version, DWORD hash) {
     const float dx = (bx + 8) * terrain_heights::Cell - camera[0], dz = (bz + 8) * terrain_heights::Cell - camera[2];
     Job job = {block, bx, bz, version, hash, dx * dx + dz * dz};
     AcquireSRWLockExclusive(&lock);
-    if (!PendingLocked(bx, bz) && jobs.size() < 96) {
-        auto at = jobs.begin();
-        while (at != jobs.end() && at->distance <= job.distance) ++at;
-        jobs.insert(at, job);
-        WakeConditionVariable(&wake);
-    }
+    const bool taken = PendingLocked(bx, bz) || jobs.size() >= 96 || InsertLocked(job);
     ReleaseSRWLockExclusive(&lock);
+    if (!taken) NoteRefused("queue", bx, bz);
 }
 static Entry* Find(const void* block, int bx, int bz) {
     for (Entry& c : cache) if (c.block == block && c.bx == bx && c.bz == bz) return &c;
@@ -144,7 +165,10 @@ static Entry* Find(const void* block, int bx, int bz) {
 // A cache slot for a new block: a free one, else the least recently used one not
 // drawn this frame or last; nullptr if every slot is in use.
 static Entry* Slot() {
-    if (int(cache.size()) < cacheBlocks) { cache.emplace_back(); return &cache.back(); }
+    if (int(cache.size()) < cacheBlocks) {
+        try { cache.emplace_back(); return &cache.back(); }   // reserved in Configure: no allocation
+        catch (...) { NoteRefused("cache", -1, -1); }
+    }
     Entry* oldest = nullptr;
     for (Entry& c : cache) if (c.lastUse < Frames - 1 && (!oldest || c.lastUse < oldest->lastUse)) oldest = &c;
     return oldest;
@@ -196,7 +220,7 @@ static void FillIdle(LONG version, bool ringBusy) {
         filledCount < 2 || filledCount > 256 || filledBlocks != filledCount - 1 ||
         !std::isfinite(filledScale) || filledScale <= 0) return;
     if (fillStable < 120) { ++fillStable; return; }
-    if (ringBusy || !thread || fillCursor >= 1024 || int(cache.size()) >= workerFill) return;
+    if (fillStopped || Paused() || ringBusy || !thread || fillCursor >= 1024 || int(cache.size()) >= workerFill) return;
     AcquireSRWLockShared(&lock);
     const bool idle = jobs.empty() && busyBx < 0 && done.empty();
     ReleaseSRWLockShared(&lock);
@@ -232,12 +256,39 @@ static void FillIdle(LONG version, bool ringBusy) {
             in.shapeHeights[z * 33 + x] = terrain_heights::At(bx + x - 8, bz + z - 8);
         const Job job = {block, bx, bz, version, Neighbourhood(bx, bz), 1.e30f, &in, surfEpoch};
         AcquireSRWLockExclusive(&lock);
-        jobs.push_back(job);
-        ++fillQueued;
-        WakeConditionVariable(&wake);
+        const bool taken = InsertLocked(job);   // the list is empty (idle, above)
         ReleaseSRWLockExclusive(&lock);
+        if (taken) ++fillQueued;
+        else NoteRefused("fill", bx, bz);
         break;
     }
+}
+// Built ahead and never drawn: the idle fill's blocks, and ring blocks the view has not come to for a while.
+static bool Unused(const Entry& e) { return e.fillOnly || (e.variants.empty() && e.lastUse < Frames - RefusedRetry); }
+// Memory was refused since the last frame, on either thread: no more filling on this land, no building ahead for
+// RefusedRetry frames (a block with an old mesh is drawn with it), and the blocks nobody has drawn are given back.
+// asked: another part of the hook found no memory (MemoryReserve.inc, also in frames that draw no terrain).
+static void Relieve(bool asked) {
+    const LONG now = refusedCount;
+    if (now == refusedSeen && !asked) return;
+    refusedSeen = now;
+    pausedUntil = Frames + RefusedRetry;
+    fillStopped = true;
+    AcquireSRWLockExclusive(&lock);
+    jobs.clear();
+    ReleaseSRWLockExclusive(&lock);
+    static LONG blocks = 0, logNext = 0;
+    static size_t bytes = 0;
+    const size_t before = cache.size();
+    for (const Entry& e : cache) if (Unused(e)) bytes += FillBytes(e);
+    cache.erase(std::remove_if(cache.begin(), cache.end(), Unused), cache.end());
+    blocks += LONG(before - cache.size());
+    if (before == cache.size() || !LogFile || Frames < logNext) return;
+    logNext = Frames + 600;
+    AcquireSRWLockExclusive(&LogLock);
+    fprintf(LogFile, "{\"event\":\"terrain-mesh-released\",\"frame\":%ld,\"refused\":%ld,\"blocks\":%ld,\"bytes\":%zu,\"cache\":%zu}\n", Frames, now, blocks, bytes, cache.size());
+    fflush(LogFile);
+    ReleaseSRWLockExclusive(&LogLock);
 }
 // Once per frame, before the first block is drawn: swap finished entries in, queue the ring.
 static void BeginFrame(const CpuCamera& cpu) {
@@ -259,7 +310,7 @@ static void BeginFrame(const CpuCamera& cpu) {
         if (r.version != version || r.hash != Neighbourhood(r.bx, r.bz)) { InterlockedIncrement(&dropped); continue; }
         Entry* e = Find(r.block, r.bx, r.bz);
         if (r.fillOnly) {
-            if (e || int(cache.size()) >= workerFill || r.fillEpoch != surfEpoch ||
+            if (e || fillStopped || int(cache.size()) >= workerFill || r.fillEpoch != surfEpoch ||
                 BlockAt(r.bx, r.bz) != r.block || SpeculativeBytes() + FillBytes(r) > FillBudget()) {
                 InterlockedIncrement(&dropped); continue;
             }
@@ -274,9 +325,10 @@ static void BeginFrame(const CpuCamera& cpu) {
         e->lastUse = lastUse;
         InterlockedIncrement(&swapped);
     }
+    Relieve(false);
     // Prefetch: blocks up to workerRing away from those drawn last frame.
     int queued = 0;
-    for (int k = 0; k < 32 * 32 && queued < 24; ++k) {
+    for (int k = Paused() ? 32 * 32 : 0; k < 32 * 32 && queued < 24; ++k) {
         if (!drawnLast[k]) continue;
         const int cbx = k / 32, cbz = k % 32;
         for (int dz = -workerRing; dz <= workerRing && queued < 24; ++dz) for (int dx = -workerRing; dx <= workerRing && queued < 24; ++dx) {
@@ -294,7 +346,10 @@ static void BeginFrame(const CpuCamera& cpu) {
             ++queued;
         }
     }
-    if (workerFill) FillIdle(version, queued != 0);
+    if (workerFill) {
+        try { FillIdle(version, queued != 0); }
+        catch (...) { NoteRefused("fill", -1, -1); }   // its snapshot; nothing was queued
+    }
 }
 static void Log() {
     if (!LogFile || Frames % 600 != 0) return;

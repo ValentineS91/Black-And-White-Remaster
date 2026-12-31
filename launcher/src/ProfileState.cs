@@ -164,10 +164,15 @@ namespace ReturnToEden
         {
             HashSet<string> names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (ProfileData profile in Profiles) {
-                ProfileValue file = profile.Values.FirstOrDefault(v => v.Name == "file");
-                if (file != null) { string name = CreatureName(WideString(file.Bytes, 14)); names.Add(name); names.Add("Physique" + name); }
+                string name = CreatureOf(profile);
+                if (name != null) { names.Add(name); names.Add("Physique" + name); }
             }
             return names;
+        }
+        internal static string CreatureOf(ProfileData profile)
+        {
+            ProfileValue file = profile.Values.FirstOrDefault(v => v.Name == "file");
+            return file == null ? null : CreatureName(WideString(file.Bytes, 14));
         }
         internal void Validate(IEnumerable<string> saveFiles)
         {
@@ -315,7 +320,7 @@ namespace ReturnToEden
             ProfileValue current = ReadValue(key, name);
             if (expected == null ? current != null :
                 current == null || current.Kind != expected.Kind || !current.Bytes.SequenceEqual(expected.Bytes))
-                throw new IOException("Profile data changed after the safety backup. Preserve the current profile before retrying.");
+                throw new IOException("Your profile changed while the launcher was restoring. Close the game and make a new backup before trying again.");
         }
         public void Merge(ProfileState state, Action beforeWrite, ProfileState safety)
         {

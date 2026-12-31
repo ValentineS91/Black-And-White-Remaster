@@ -241,7 +241,7 @@ namespace ReturnToEden
                     return "Weather: unexpected Open-Meteo response.";
                 WeatherPresetInfo p = MapWmoToPreset(wmo);
                 string where = String.IsNullOrWhiteSpace(place) ? (lat.ToString("F2", inv) + ", " + lon.ToString("F2", inv)) : place;
-                return "Weather: " + where + " · " + tempC.ToString("F1", inv) + " °C · " + p.Description + " (preset " + p.Preset.ToString(inv) + ")";
+                return "Weather: " + where + " · " + tempC.ToString("F1", inv) + " °C · " + p.Description + " · data by Open-Meteo.com"; // credit asked for by its CC BY 4.0 licence
             } catch (Exception ex) {
                 return "Weather unavailable (" + ex.GetType().Name + ").";
             }

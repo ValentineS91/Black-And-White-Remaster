@@ -1,6 +1,42 @@
 // The engine rebuilds the table texture between visits. Match its coastline and
 // colours to a captured campaign reference, then bind that reference only for
 // the relief draw. Never modify a game-owned surface or guess on custom maps.
+//
+// The public build (30 Dec 2026) carries no captured picture. It has a mark per land instead, written by
+// tools/buildings/table_marks.py: the coastline as one bit per texel, an average colour for each of 8 x 8 squares and
+// the key of the plain picture those two make. The land is recognised by the same two tests, and that plain picture is
+// what is bound: table_marks.usda gives its key the same remade map as the captured reference has.
+struct Mark { BYTE land[8192]; BYTE mean[8][8][3]; std::uint64_t key; };
+static_assert(sizeof(Mark) == 8392, "table_marks.py writes this layout");
+static bool Coast(const Mark& m, int j) { return (m.land[j >> 3] >> (j & 7) & 1) != 0; }
+static void PaintMark(const Mark& m, WORD* out) {
+    for (int j = 0; j < 65536; ++j) {
+        const BYTE* c = m.mean[j >> 13][(j >> 5) & 7];
+        out[j] = Coast(m, j) ? WORD(0xf000 | ((c[0] + 8) / 17) << 8 | ((c[1] + 8) / 17) << 4 | ((c[2] + 8) / 17)) : WORD(0);
+    }
+}
+// The same limits as for a captured reference: 99% of the land in common, and one 4-bit step (17 of 255) per channel.
+static bool FitsMark(const Mark& m, const WORD* raw, int& common, int& total, unsigned& error) {
+    unsigned sum[8][8][3] = {}, count[8][8] = {}, texels = 0;
+    double off = 0.0;
+    common = total = 0;
+    for (int j = 0; j < 65536; ++j) {
+        const bool a = Coast(m, j), b = (raw[j] & 0x8000) != 0;
+        total += a || b;
+        if (!a || !b) continue;
+        ++common;
+        const int y = j >> 13, x = (j >> 5) & 7;
+        ++count[y][x];
+        for (int c = 0; c < 3; ++c) sum[y][x][c] += ((raw[j] >> (8 - 4 * c)) & 15) * 17;
+    }
+    for (int y = 0; y < 8; ++y) for (int x = 0; x < 8; ++x) {
+        if (!count[y][x]) continue;
+        texels += count[y][x];
+        for (int c = 0; c < 3; ++c) off += std::fabs(double(sum[y][x][c]) - double(m.mean[y][x][c]) * count[y][x]);
+    }
+    error = texels ? unsigned(off * 1000.0 / (17.0 * 3.0 * texels)) : ~0u;   // thousandths of a step
+    return total && common * 100 >= total * 99 && error <= 1000;
+}
 static IDirectDrawSurface7* stableMap = nullptr;
 static IDirectDrawSurface7* lastSource = nullptr; // identity only
 static LONG lastVisit = -1;
@@ -49,15 +85,27 @@ static IDirectDrawSurface7* CampaignMap(IDirectDrawSurface7* src) {
     static constexpr std::uint64_t keys[] = {0x1620680EA19B79E1ull, 0x9F4CEAAF224FAFB7ull, 0xFC727CC6ECEFF1E6ull,
                                              0xE7D480E0ECAA94A9ull, 0x5B66917324135250ull};
     const auto original = XXH3_64bits(raw.data(), 131072);
+    const HRSRC markRes = FindResourceW(mod, MAKEINTRESOURCEW(601), MAKEINTRESOURCEW(10));
+    const Mark* marks = markRes && SizeofResource(mod, markRes) == 5 * sizeof(Mark)
+        ? static_cast<const Mark*>(LockResource(LoadResource(mod, markRes))) : nullptr;
     for (int i = 0; i < 5; ++i) {
         if (original == keys[i]) { lastSource = src; return nullptr; }
-        HRSRC res = FindResourceW(mod, MAKEINTRESOURCEW(101 + 100*i), MAKEINTRESOURCEW(10));
-        if (!res || SizeofResource(mod, res) != 262292) continue;
-        const auto* bytes = static_cast<const BYTE*>(LockResource(LoadResource(mod, res)));
-        if (!bytes) continue;
+        const std::uint64_t key = marks ? marks[i].key : keys[i];
         unsigned error = 0;
         int common = 0, total = 0, changed = 0;
-        for (int j = 0; j < 65536; ++j) {
+        const BYTE* bytes = nullptr;
+        if (marks) {
+            const bool fits = FitsMark(marks[i], raw.data(), common, total, error);
+            ReferenceProbe("mark", common, total, unsigned(i + 1), error);
+            if (!fits) continue;
+            PaintMark(marks[i], packed.data());
+        } else {
+            HRSRC res = FindResourceW(mod, MAKEINTRESOURCEW(101 + 100*i), MAKEINTRESOURCEW(10));
+            if (!res || SizeofResource(mod, res) != 262292) continue;
+            bytes = static_cast<const BYTE*>(LockResource(LoadResource(mod, res)));
+            if (!bytes) continue;
+        }
+        for (int j = 0; bytes && j < 65536; ++j) {
             const BYTE* c = bytes + 148 + 4*j;
             packed[j] = WORD((c[3] >> 4) << 12 | (c[0] >> 4) << 8 | (c[1] >> 4) << 4 | (c[2] >> 4));
             if ((packed[j] | raw[j]) & 0x8000) {
@@ -68,11 +116,11 @@ static IDirectDrawSurface7* CampaignMap(IDirectDrawSurface7* src) {
                     error += unsigned(std::abs(((packed[j] >> shift) & 15) - ((raw[j] >> shift) & 15)));
             }
         }
-        ReferenceProbe("coast", common, total, changed, error);
+        if (bytes) ReferenceProbe("coast", common, total, changed, error);
         // Visit-to-visit colour rounding changes many texels. Require 99% land
         // overlap and at most one 4-bit step per channel on average.
-        if (!total || common*100 < total*99 || error > unsigned(3*total) ||
-            XXH3_64bits(packed.data(), 131072) != keys[i]) continue;
+        if (!total || common*100 < total*99 || (bytes && error > unsigned(3*total)) ||
+            XXH3_64bits(packed.data(), 131072) != key) continue;
         IDirectDraw7* dd = nullptr;
         IUnknown* unk = nullptr;
         if (FAILED(src->GetDDInterface(reinterpret_cast<void**>(&unk))) || !unk) return nullptr;
@@ -101,7 +149,7 @@ static IDirectDrawSurface7* CampaignMap(IDirectDrawSurface7* src) {
         if (LogFile) {
             AcquireSRWLockExclusive(&LogLock);
             fprintf(LogFile, "{\"event\":\"table-reference\",\"frame\":%ld,\"land\":%d,\"source\":\"%016llX\",\"key\":\"%016llX\",\"common\":%d,\"total\":%d,\"changed\":%d}\n",
-                    Frames, i+1, original, keys[i], common, total, changed);
+                    Frames, i+1, original, key, common, total, changed);
             ReleaseSRWLockExclusive(&LogLock);
         }
         lastSource = src;

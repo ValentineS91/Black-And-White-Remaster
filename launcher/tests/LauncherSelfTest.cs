@@ -418,6 +418,206 @@ namespace ReturnToEden
             Check(true, "offline Binary values are bounded without inferring an unproved fixed native size");
             Check(Directory.GetDirectories(profileStaging).Length == 0, "profile metadata fixtures leave no abandoned staging folders");
         }
+        // One Windows account with two installations: worlds, profiles and the backup folder are shared, creature files are not.
+        sealed class TwoInstalls
+        {
+            internal readonly LauncherPaths Old, New;
+            readonly string staging; // Short, because test roots can already be long.
+            internal readonly FixtureProfiles Store = new FixtureProfiles { Current = Wide("Profile", "q", RegistryValueKind.Binary) };
+            internal TwoInstalls(string root)
+            {
+                staging = Path.Combine(root, "s");
+                Old = new LauncherPaths(Path.Combine(root, "o"), Path.Combine(root, "l"), Path.Combine(root, "d"));
+                New = new LauncherPaths(Path.Combine(root, "n"), Path.Combine(root, "l"), Path.Combine(root, "d"));
+                Train("_q", "C1234.erc"); Creature(New, "NemesisCreature", "template");
+            }
+            internal void Train(string key, string creature)
+            {
+                Store.Data[key] = FixtureProfile(key, creature); World(key, "world " + key);
+                Creature(Old, creature, "mind " + creature); Creature(Old, "Physique" + creature, "body " + creature);
+            }
+            internal static string Mind(LauncherPaths paths, string name) { return LauncherPaths.Child(paths.Game, @"Scripts\CreatureMind\" + name); }
+            internal static void Creature(LauncherPaths paths, string name, string text)
+            { Directory.CreateDirectory(Path.GetDirectoryName(Mind(paths, name))); File.WriteAllText(Mind(paths, name), text); }
+            internal string WorldFile(string key) { return LauncherPaths.Child(Old.Saves, @"Profiles\" + key + @"\world.sav"); }
+            internal void World(string key, string text) { Directory.CreateDirectory(Path.GetDirectoryName(WorldFile(key))); File.WriteAllText(WorldFile(key), text); }
+            internal string Backup() { return SaveService.Backup(Old, Store, () => false, false); }
+            internal RestorePlan Stage(string zip) { return SaveService.Stage(zip, staging, () => false); }
+            internal bool Arrived(string creature)
+            { return File.ReadAllText(Mind(New, creature)) == "mind " + creature && File.ReadAllText(Mind(New, "Physique" + creature)) == "body " + creature; }
+            internal int Copies { get { return Directory.GetFiles(New.Backups, "*.zip").Length; } }
+            internal string State()
+            {
+                return Store.Writes + "|" + String.Join("|", new[] { Old.Saves, Old.Game, New.Game }.SelectMany(SaveService.FilesUnder)
+                    .OrderBy(path => path, StringComparer.Ordinal).Select(path => path + "=" + File.ReadAllText(path)));
+            }
+            // The refusal must name its reason, leave every file and profile alone, and clear its staging folder.
+            internal void Refuses(string zip, string reason, int copies, string name, Func<bool> running = null, bool support = true)
+            {
+                string before = State(), message = ""; int had = Copies;
+                using (RestorePlan plan = Stage(zip)) {
+                    try { SaveService.Restore(plan, New.Saves, New.Backups, support ? New.Game : null, support ? Store : null, running ?? (() => false)); }
+                    catch (IOException error) { message = error.Message; }
+                    catch (InvalidDataException error) { message = error.Message; }
+                }
+                Check(message.Contains(reason) && (running != null || State() == before) && Copies == had + copies &&
+                    Directory.GetDirectories(staging).Length == 0, "carry-over still refuses " + name);
+            }
+        }
+        static void CarryOverTests(string root)
+        {
+            root = Path.Combine(root, "co");
+            TwoInstalls two = new TwoInstalls(Path.Combine(root, "a"));
+            string backup = two.Backup(); two.World("_q", "later world");
+            string safetyZip;
+            using (RestorePlan plan = two.Stage(backup)) {
+                Check(plan.AbsentNotice.Length == 0, "no carry-over notice before the installation has been checked");
+                SaveService.Preflight(plan, two.New, two.Store);
+                string prompt = SaveMessages.RestorePrompt(backup, plan, 1, true);
+                Check(plan.AbsentHere.SequenceEqual(new[] { "C1234.erc", "PhysiqueC1234.erc" }) && prompt.Contains("not in this copy of the game yet") &&
+                    prompt.Contains("make a new one where you last played"), "prompt says the creature is absent here and the safety copy will lack it");
+                RestoreResult result = SaveService.Restore(plan, two.New, two.Store, () => false);
+                safetyZip = result.CurrentBackup;
+                Check(two.Arrived("C1234.erc") && File.ReadAllText(two.WorldFile("_q")) == "world _q" && result.RestoredCreatures == 2 &&
+                    ProfileState.CreatureOf(two.Store.Data["_q"]) == "C1234.erc" && ProfileState.WideString(two.Store.Current.Bytes, 48) == "q",
+                    "backup from the older installation brings world, profile and creature into a new installation");
+                Check(File.ReadAllText(TwoInstalls.Mind(two.Old, "C1234.erc")) == "mind C1234.erc" &&
+                    File.ReadAllText(TwoInstalls.Mind(two.New, "NemesisCreature")) == "template", "older installation and shipped creature files are untouched");
+                Check(SaveMessages.Restored(result).Contains("but not the creature") && SaveMessages.Restored(result).Contains(safetyZip),
+                    "finish message says what the safety copy does not hold");
+            }
+            using (RestorePlan safety = two.Stage(safetyZip))
+                Check(safety.Profiles.CreatureFiles.Count == 0 && ProfileState.CreatureOf(safety.Profiles.Profiles.Single()) == "C1234.erc" &&
+                    SaveService.CoverageProblem(safety).Contains("missing") && ReadEntry(safetyZip, "Profiles/_q/world.sav") == "later world",
+                    "safety copy keeps the earlier world and records the creature as absent");
+            two.Refuses(safetyZip, "Missing: C1234.erc, PhysiqueC1234.erc", 0, "the safety copy as a backup once the creature is here");
+            File.Delete(TwoInstalls.Mind(two.New, "C1234.erc")); File.Delete(TwoInstalls.Mind(two.New, "PhysiqueC1234.erc"));
+            two.Refuses(safetyZip, "This backup is incomplete", 0, "the safety copy as a backup while the creature is absent");
+            foreach (string half in new[] { "C1234.erc", "PhysiqueC1234.erc" }) {
+                TwoInstalls.Creature(two.New, half, "partly copied");
+                using (RestorePlan plan = two.Stage(backup)) {
+                    RestoreResult result = SaveService.Restore(plan, two.New, two.Store, () => false);
+                    Check(two.Arrived("C1234.erc") && result.AbsentHere.Length == 1 && ReadEntry(result.CurrentBackup, ProfileState.Creatures + half) == "partly copied",
+                        "restore completes a half-copied pair and first saves " + half);
+                }
+                File.Delete(TwoInstalls.Mind(two.New, half == "C1234.erc" ? "PhysiqueC1234.erc" : "C1234.erc"));
+                File.Delete(TwoInstalls.Mind(two.New, half));
+            }
+            using (RestorePlan plan = two.Stage(backup)) {
+                SaveService.Restore(plan, two.New, two.Store, () => false);
+                RestoreResult again = SaveService.Restore(plan, two.New, two.Store, () => false);
+                using (RestorePlan safety = two.Stage(again.CurrentBackup))
+                    Check(again.AbsentHere.Length == 0 && again.SafetyNotice.Length == 0 && plan.AbsentNotice.Length == 0 && SaveService.CoverageProblem(safety) == "",
+                        "once the creature is here the next safety copy is complete and no notice appears");
+            }
+
+            // Stop after the world, after the first creature file, and at the profile write. Then run it again.
+            for (int stop = 0; stop < 3; stop++) {
+                TwoInstalls cut = new TwoInstalls(Path.Combine(root, "i" + stop)); string zip = cut.Backup(); cut.World("_q", "later world");
+                string first = null, message = "";
+                using (RestorePlan plan = cut.Stage(zip)) {
+                    cut.Store.FailWrites = stop == 2;
+                    try {
+                        SaveService.Restore(plan, cut.New, cut.Store, () => stop == 0 ? File.ReadAllText(cut.WorldFile("_q")) == "world _q" :
+                            stop == 1 && plan.Profiles.CreatureFiles.Any(name => File.Exists(TwoInstalls.Mind(cut.New, name))));
+                    } catch (IOException error) { message = error.Message; }
+                    cut.Store.FailWrites = false;
+                    first = Directory.GetFiles(cut.New.Backups, "*.zip").Single(path => path != zip);
+                    int arrived = plan.Profiles.CreatureFiles.Count(name => File.Exists(TwoInstalls.Mind(cut.New, name)));
+                    Check(arrived == stop && cut.Store.Writes == 0 && message.Contains(first) && message.Contains("run Restore Backup again"),
+                        "interruption " + stop + " leaves the profile alone and says to run the restore again");
+                    SaveService.Restore(plan, cut.New, cut.Store, () => false);
+                }
+                Check(cut.Arrived("C1234.erc") && File.ReadAllText(cut.WorldFile("_q")) == "world _q" && ReadEntry(first, "Profiles/_q/world.sav") == "later world",
+                    "running the restore again after interruption " + stop + " finishes and keeps the first safety copy");
+            }
+
+            TwoInstalls pair = new TwoInstalls(Path.Combine(root, "b")); pair.Train("_k", "C88.erc"); string both = pair.Backup();
+            using (RestorePlan plan = pair.Stage(both)) {
+                RestoreResult result = SaveService.Restore(plan, pair.New, pair.Store, () => false);
+                Check(pair.Arrived("C1234.erc") && pair.Arrived("C88.erc") && result.AbsentHere.Length == 4, "two profiles bring both creature pairs across");
+            }
+            TwoInstalls later = new TwoInstalls(Path.Combine(root, "c")); string one = later.Backup(); later.Train("_k", "C88.erc");
+            using (RestorePlan plan = later.Stage(one)) {
+                RestoreResult result = SaveService.Restore(plan, later.New, later.Store, () => false);
+                Check(later.Arrived("C1234.erc") && !File.Exists(TwoInstalls.Mind(later.New, "C88.erc")) && result.AbsentHere.Length == 4 &&
+                    plan.AbsentNotice.Contains("That profile will stay as it is") && File.ReadAllText(later.WorldFile("_k")) == "world _k" &&
+                    ProfileState.CreatureOf(later.Store.Data["_k"]) == "C88.erc", "a profile that is not in the backup keeps its world and creature link");
+            }
+
+            // A profile that has moved on to another creature must not lose its only link to it.
+            TwoInstalls moved = new TwoInstalls(Path.Combine(root, "e")); string earlier = moved.Backup(); moved.Train("_q", "C9999.erc");
+            moved.Refuses(earlier, "C9999.erc", 0, "a backup whose creature differs from an absent current one");
+            foreach (string half in new[] { "PhysiqueC9999.erc", "C9999.erc" }) {
+                TwoInstalls.Creature(moved.New, half, "one half");
+                moved.Refuses(earlier, "C9999.erc", 0, "a backup whose creature differs when only " + half + " is here");
+                File.Delete(TwoInstalls.Mind(moved.New, half));
+            }
+            TwoInstalls.Creature(moved.New, "C9999.erc", "other mind"); TwoInstalls.Creature(moved.New, "PhysiqueC9999.erc", "other body");
+            using (RestorePlan plan = moved.Stage(earlier)) {
+                RestoreResult result = SaveService.Restore(plan, moved.New, moved.Store, () => false);
+                Check(moved.Arrived("C1234.erc") && ReadEntry(result.CurrentBackup, ProfileState.Creatures + "C9999.erc") == "other mind" && result.AbsentHere.Length == 0,
+                    "a different creature that is wholly here is saved first and then replaced as before");
+            }
+            TwoInstalls swapped = new TwoInstalls(Path.Combine(root, "f")); swapped.Train("_k", "C88.erc"); string straight = swapped.Backup();
+            swapped.Store.Data["_q"] = FixtureProfile("_q", "C88.erc"); swapped.Store.Data["_k"] = FixtureProfile("_k", "C1234.erc");
+            swapped.Refuses(straight, "different creature", 0, "profiles that exchanged creatures");
+
+            TwoInstalls bad = new TwoInstalls(Path.Combine(root, "g")); string good = bad.Backup();
+            TwoInstalls.Creature(bad.New, "C1234.erc", "");
+            bad.Refuses(good, "empty", 1, "an empty creature file here even when its partner is absent");
+            File.Delete(TwoInstalls.Mind(bad.New, "C1234.erc"));
+            Directory.CreateDirectory(TwoInstalls.Mind(bad.New, "PhysiqueC1234.erc"));
+            bad.Refuses(good, "conflicts", 0, "a folder in place of a creature file");
+            Directory.Delete(TwoInstalls.Mind(bad.New, "PhysiqueC1234.erc"));
+            bad.Refuses(good, "requires offline profile", 0, "a restore without profile support", null, false);
+            foreach (string name in new[] { "C1234.erc", "PhysiqueC1234.erc" }) {
+                string text = File.ReadAllText(TwoInstalls.Mind(bad.Old, name));
+                File.WriteAllText(TwoInstalls.Mind(bad.Old, name), ""); string empty = bad.Backup();
+                bad.Refuses(empty, "empty", 0, "an incoming backup with an empty " + name);
+                File.Delete(TwoInstalls.Mind(bad.Old, name)); string half = bad.Backup();
+                bad.Refuses(half, "Missing: " + name, 0, "an incoming backup without " + name);
+                TwoInstalls.Creature(bad.Old, name, text);
+            }
+            bad.Store.Data.Add("_z", FixtureProfile("_z", "C1234.erc"));
+            bad.Refuses(good, "Another profile", 0, "a creature file that an unrelated profile also uses");
+            bad.Store.Data.Remove("_z");
+            bad.World("_m", "unregistered world");
+            bad.Refuses(good, "no matching offline profile", 1, "a current world with no registered profile");
+            Directory.Delete(Path.GetDirectoryName(bad.WorldFile("_m")), true);
+            bad.Store.Current = Wide("Profile", "gone", RegistryValueKind.Binary);
+            bad.Refuses(good, "selected profile is missing", 1, "a current selection with no registered profile");
+            bad.Store.Current = Wide("Profile", "q", RegistryValueKind.Binary);
+            string filesOnly = Path.Combine(root, "files-only.zip"); CreateZip(filesOnly, "Profiles/_q/world.sav");
+            bad.Refuses(filesOnly, "incomplete", 1, "a files-only backup that would replace a world here");
+            using (RestorePlan plan = bad.Stage(good)) {
+                string before = bad.State();
+                File.WriteAllText(LauncherPaths.Child(plan.Folder, (ProfileState.Creatures + "C1234.erc").Replace('/', '\\')), "tampered");
+                Reject(() => SaveService.Restore(plan, bad.New, bad.Store, () => false), "carry-over still refuses a creature file damaged after staging");
+                Check(bad.State() == before, "damaged staging changes nothing in the new installation");
+            }
+            bad.World("_q", "current world");
+            foreach (bool late in new[] { false, true }) {
+                // Arrive just after the safety copy is written, or between the world and the creature.
+                int start = bad.Copies; string arriving = TwoInstalls.Mind(bad.New, "C1234.erc");
+                bad.Refuses(good, late ? "changed while the launcher was restoring" : "that copy is incomplete", 1,
+                    "a creature file that appears " + (late ? "between the world and the creature" : "after the safety copy"), () => {
+                    if (!File.Exists(arriving) && (late ? File.ReadAllText(bad.WorldFile("_q")) == "world _q" : bad.Copies > start))
+                        TwoInstalls.Creature(bad.New, "C1234.erc", "just arrived");
+                    return false;
+                });
+                Check(File.ReadAllText(arriving) == "just arrived" && !File.Exists(TwoInstalls.Mind(bad.New, "PhysiqueC1234.erc")) &&
+                    File.ReadAllText(bad.WorldFile("_q")) == (late ? "world _q" : "current world") && bad.Store.Writes == 0,
+                    "the file that appeared is kept and the profile is not written");
+                if (!late) File.Delete(arriving);
+            }
+            TwoInstalls.Creature(bad.New, "PhysiqueC1234.erc", "body here"); int calls = 0;
+            bad.Refuses(good, "incomplete", 1, "a creature file that disappears during the restore", () => {
+                if (++calls == 2) File.Delete(TwoInstalls.Mind(bad.New, "PhysiqueC1234.erc"));
+                return false;
+            });
+            Check(File.ReadAllText(TwoInstalls.Mind(bad.New, "C1234.erc")) == "just arrived" && bad.Store.Writes == 0, "a disappearing file stops the restore before any write");
+        }
         internal static int Run(string directory)
         {
             string root = Path.GetFullPath(directory);
@@ -681,6 +881,7 @@ namespace ReturnToEden
                 using (RestorePlan plan = SaveService.Stage(unicode, paths.Staging, () => false))
                     Check(plan.Files.Length == 1 && plan.Files[0] == "Profiles/Éden/世界.sav", "Unicode ZIP paths and CRCs survive staging");
                 ProfileTests(root);
+                CarryOverTests(root);
                 EnhancedTests(root);
                 SelectorTests();
                 SessionLifecycleTests();

@@ -1647,6 +1647,7 @@ static void FlipLog(DWORD primitive, const unsigned char* flip, size_t groups, c
         it != prims.end() && it->second.name ? it->second.name->c_str() : "", static_cast<unsigned long long>(mask), v.c_str());
 }
 static const char* refusing = "";
+static volatile LONG roundedChecks = 0;   // draws kept because the difference was float rounding (refused before 29 Dec 2026)
 static int Refuse(const char* why) {
     lastRefusal = why;
     if (InterlockedIncrement(&refusedCount) <= 40) Log("{\"event\":\"skinned-replace-refused-draw\",\"frame\":%ld,\"why\":\"%s\",\"original\":\"%s\"}\n", Frames, why, refusing);
@@ -1689,7 +1690,7 @@ static void LivingCorrelate(LONG frame);
 namespace morphable {
 static bool hooked = false, logOn = false;
 static SRWLOCK lock = SRWLOCK_INIT;
-struct Info { DWORD mesh = 0; float logged[3] = {9.f, 9.f, 9.f}; bool forced = false; float saved[3] = {}; char names[8][32] = {}; };
+struct Info { DWORD mesh = 0; float logged[3] = {9.f, 9.f, 9.f}; bool forced = false; float saved[3] = {}; float own = 0.f; bool coatForced = false; char names[8][32] = {}; };
 static std::unordered_map<DWORD, Info> objects;          // Morphable -> what the bridge knows
 static std::unordered_map<DWORD, DWORD> byPrim;          // primitive of a slot-0 mesh -> Morphable
 struct Force { LONG from = 0, to = 0; float v[3] = {}; bool set[3] = {}; };
@@ -1739,10 +1740,16 @@ extern "C" void __cdecl OnUpdate(DWORD M) {
         for (int k = 0; k < forceCount; ++k) if (camera >= forces[k].from && camera <= forces[k].to) { f = &forces[k]; break; }
         if (f) {
             if (!info.forced) { for (int i = 0; i < 3; ++i) SafeCopy(&info.saved[i], &w[2 * i], 4); info.forced = true; }
+            // 29 Dec 2026: the game repaints a hurt creature's skin (0x4864E0) from its own alignment, set again before
+            // each of these calls, not from the forced one. The scar overlay would lift that whole coat (white patches
+            // on the evil polar bear, runs evilfang-b), so it is left out while the two differ. Diagnostic runs only.
+            float now = 0.f;
+            if (f->set[0] && SafeCopy(&now, &w[0], 4) && now != f->v[0]) info.own = now;
+            info.coatForced = f->set[0] && std::abs(info.own - f->v[0]) > .03f;
             for (int i = 0; i < 3; ++i) if (f->set[i]) { float v = f->v[i]; SIZE_T done = 0; WriteProcessMemory(GetCurrentProcess(), &w[2 * i], &v, 4, &done); }
         } else if (info.forced) {
             for (int i = 0; i < 3; ++i) { SIZE_T done = 0; WriteProcessMemory(GetCurrentProcess(), &w[2 * i], &info.saved[i], 4, &done); }
-            info.forced = false;
+            info.forced = info.coatForced = false;
         }
     }
     if (logOn) {
@@ -1793,7 +1800,7 @@ static void Install() {
     Log("{\"event\":\"morphable-hook\",\"at\":\"%08lx\"}\n", HookAt);
 }
 // The Morphable whose slot-0 mesh holds this primitive, its weights and present variant slots and names.
-struct Live { DWORD M = 0; float w[3] = {}; DWORD slots[8] = {}; char names[8][32] = {}; };
+struct Live { DWORD M = 0; float w[3] = {}; bool coatForced = false; DWORD slots[8] = {}; char names[8][32] = {}; };
 static bool Find(DWORD primitive, Live& out) {
     if (!hooked) return false;
     AcquireSRWLockShared(&lock);
@@ -1802,7 +1809,7 @@ static bool Find(DWORD primitive, Live& out) {
     if (ok) {
         out.M = it->second;
         auto o = objects.find(out.M);
-        if (o != objects.end()) memcpy(out.names, o->second.names, sizeof(out.names));
+        if (o != objects.end()) { memcpy(out.names, o->second.names, sizeof(out.names)); out.coatForced = o->second.coatForced; }
     }
     ReleaseSRWLockShared(&lock);
     if (!ok) return false;
@@ -1899,9 +1906,11 @@ static int TryDraw(int kind, IDirect3DDevice7* device, D3DPRIMITIVETYPE type, DW
     G.resize(size_t(rep0.bones) * 12);
     if (!SafeCopy(G.data(), reinterpret_cast<const void*>(static_cast<uintptr_t>(bones)), G.size() * 4)) return Refuse("bones-unreadable");
     if (addressProbe) AddressSample();
+    float cameraT[3] = {};   // SkinnedCheck.h: zero unless the bones come in world space
     if (kind == 3 || worldBones) {
         float camera[12];
         if (!SafeCopy(camera, reinterpret_cast<const void*>(0x00ea9e40), sizeof(camera))) return Refuse("camera");
+        memcpy(cameraT, camera + 9, sizeof(cameraT));
         for (int b = 0; b < rep0.bones; ++b) Mul43(&G[size_t(b) * 12], camera, &G[size_t(b) * 12]);
     }
     for (float v : G) if (!std::isfinite(v)) return Refuse("bones-not-finite");
@@ -1913,6 +1922,7 @@ static int TryDraw(int kind, IDirect3DDevice7* device, D3DPRIMITIVETYPE type, DW
         DWORD groupCount = 0, groupAddress = 0;
         memcpy(&groupCount, header + 0x20, 4); memcpy(&groupAddress, header + 0x24, 4);
         DWORD v = 0; int checked = 0;
+        bool roundedCheck = false;   // a vertex past the fixed limit but within float rounding
         // Vertices the game blends toward a partner (creatures) are not plain bone transforms.
         // Bulk-copy the blend table in one SEH frame and stamp a generation counter (O(1) clear).
         static thread_local std::vector<DWORD> blendedGen;
@@ -1955,7 +1965,11 @@ static int TryDraw(int kind, IDirect3DDevice7* device, D3DPRIMITIVETYPE type, DW
                     if (!(o[2] > 0)) return Refuse("check-behind");
                     if (seenV.x <= .5f || seenV.y <= .5f || seenV.x >= 2 * cpu.halfW - 1.5f || seenV.y >= 2 * cpu.halfH - 1.5f) { v += group[0]; continue; }
                     const float sx = (o[0] / o[2] + 1) * cpu.halfW, sy = cpu.halfH - cpu.halfH * o[1] / o[2];
-                    if (std::abs(sx - seenV.x) > .1f || std::abs(sy - seenV.y) > .1f) {
+                    const float offX = std::abs(sx - seenV.x), offY = std::abs(sy - seenV.y);
+                    const bool overFixed = offX > .1f || offY > .1f;
+                    if (overFixed && offX <= skinned_check::Limit(.1f, cameraT, o[2], cpu.halfW) && offY <= skinned_check::Limit(.1f, cameraT, o[2], cpu.halfH)) {
+                        roundedCheck = true;
+                    } else if (overFixed) {
                         static volatile LONG detailed = 0;
                         if (InterlockedIncrement(&detailed) <= 12) {
                             DWORD bc = 0, ba = 0, gate = 0; BlendTable(primitive, bc, ba);
@@ -1974,6 +1988,7 @@ static int TryDraw(int kind, IDirect3DDevice7* device, D3DPRIMITIVETYPE type, DW
             }
             v += group[0];
         }
+        if (roundedCheck) InterlockedIncrement(&roundedChecks);
     }
     const float* v2w = cam.v2w;
     const float* eye = cam.eye;
@@ -2097,11 +2112,11 @@ static int TryDraw(int kind, IDirect3DDevice7* device, D3DPRIMITIVETYPE type, DW
     const size_t V = rep.pos.size() / 3;
     // Morphs: the game's live weights for this object (only remade when they change).
     std::uint32_t textureLevels = 0;
-    bool morphChanged = false;
+    bool morphChanged = false, coatForced = false;
     if (!rep.morphs.empty() && morphsOn) {
         morphable::Live live;
         float w[8] = {};
-        if (morphable::Find(primitive, live)) MorphWeights(rep, live, w);
+        if (morphable::Find(primitive, live)) { MorphWeights(rep, live, w); coatForced = live.coatForced; }
         else InterlockedIncrement(&morphUnmapped);
         InterlockedIncrement(&morphDraws);
         bool same = inst.morphed;
@@ -2567,7 +2582,7 @@ static int TryDraw(int kind, IDirect3DDevice7* device, D3DPRIMITIVETYPE type, DW
             fxChangedTf = true; handledFx = true;
             InterlockedIncrement(&statusFreezeDraws);
         }
-        if (!handledFx && creatureScars && textureWas != nullptr) {
+        if (!handledFx && creatureScars && !coatForced && textureWas != nullptr) {
             if (IDirectDrawSurface7* ov = UpdateScarOverlay(device, rep, textureWas, inst.morphW, rep.morphs.size())) {
                 const DWORD figByte = (fxTfWas & 0xFFFFFF00u) == 0xFFFEFB00u ? (fxTfWas & 0xFFu) : 0u;
                 if (!logStages) {
@@ -2736,8 +2751,8 @@ static void LogCounters(LONG frame) {
     if (lodOn)
         Log("{\"event\":\"skinned-lod-counters\",\"frame\":%ld,\"mid_draws\":%ld,\"far_draws\":%ld,\"vertices_saved\":%ld}\n", frame,
             InterlockedExchange(&lodMidDraws, 0), InterlockedExchange(&lodFarDraws, 0), InterlockedExchange(&lodVerticesSaved, 0));
-    Log("{\"event\":\"skinned-replace\",\"frame\":%ld,\"drawn\":%ld,\"skipped_prims\":%ld,\"cached_poses\":%ld,\"throttled_poses\":%ld,\"far_fallback\":%ld,\"refused\":%ld,\"last_refusal\":\"%s\",\"skinned_vertices\":%lld,\"cpu_ms\":%.2f,\"instances\":%zu,\"seen_living\":%zu,\"blended_draws\":%ld,\"mirrored_draws\":%ld,\"skin_only_ms\":%.2f,\"morph_draws\":%ld,\"morph_remakes\":%ld,\"morph_unmapped\":%ld,\"morph_updates\":%ld,\"shared_albedos\":%zu,\"unique_textures\":%ld,\"shared_reuses\":%ld,\"bytes_freed\":%lld,\"lazy_loaded\":%ld,\"status_invis\":%ld,\"status_freeze\":%ld,\"status_scars\":%ld}\n",
-        frame, drawnCount, skippedPrims, cachedPoses, throttledPoses, farFallback, refusedCount, lastRefusal, static_cast<long long>(skinnedVertices), double(InterlockedExchange(&skinMicros, 0)) / 1000.0, instances.size(), seenCount, blendedDraws, mirroredDraws, double(InterlockedExchange(&skinOnlyMicros, 0)) / 1000.0, morphDraws, morphRemakes, morphUnmapped, morphable::updates, sharedAlbedos.size(), uniqueTexturesUploaded, sharedReuses, static_cast<long long>(bytesFreed), lazyLoadedCount, statusInvisDraws, statusFreezeDraws, statusScarDraws);
+    Log("{\"event\":\"skinned-replace\",\"frame\":%ld,\"drawn\":%ld,\"skipped_prims\":%ld,\"cached_poses\":%ld,\"throttled_poses\":%ld,\"far_fallback\":%ld,\"refused\":%ld,\"last_refusal\":\"%s\",\"skinned_vertices\":%lld,\"cpu_ms\":%.2f,\"instances\":%zu,\"seen_living\":%zu,\"blended_draws\":%ld,\"mirrored_draws\":%ld,\"skin_only_ms\":%.2f,\"morph_draws\":%ld,\"morph_remakes\":%ld,\"morph_unmapped\":%ld,\"morph_updates\":%ld,\"shared_albedos\":%zu,\"unique_textures\":%ld,\"shared_reuses\":%ld,\"bytes_freed\":%lld,\"lazy_loaded\":%ld,\"status_invis\":%ld,\"status_freeze\":%ld,\"status_scars\":%ld,\"rounded_checks\":%ld}\n",
+        frame, drawnCount, skippedPrims, cachedPoses, throttledPoses, farFallback, refusedCount, lastRefusal, static_cast<long long>(skinnedVertices), double(InterlockedExchange(&skinMicros, 0)) / 1000.0, instances.size(), seenCount, blendedDraws, mirroredDraws, double(InterlockedExchange(&skinOnlyMicros, 0)) / 1000.0, morphDraws, morphRemakes, morphUnmapped, morphable::updates, sharedAlbedos.size(), uniqueTexturesUploaded, sharedReuses, static_cast<long long>(bytesFreed), lazyLoadedCount, statusInvisDraws, statusFreezeDraws, statusScarDraws, roundedChecks);
 }
 
 // ---------------------------------------------------------------- living things (follow)

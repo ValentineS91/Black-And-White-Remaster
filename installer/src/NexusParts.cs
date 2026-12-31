@@ -22,7 +22,8 @@ internal static class NexusParts
             if (progress != null) progress(0, Parts.Length, "Checking " + fields[2]);
             long size = long.Parse(fields[0], CultureInfo.InvariantCulture);
             string match = files.FirstOrDefault(path =>
-                new FileInfo(path).Length == size && InstallerCore.ComputeSha256(path) == fields[1]);
+                new FileInfo(path).Length == size && InstallerCore.ComputeSha256(path, percent =>
+                    { if (progress != null) progress(percent, 100, "Checking " + fields[2] + ", " + percent + "%"); }) == fields[1]);
             if (match == null)
                 throw new InvalidDataException("Missing or damaged download: " + fields[2] +
                     ". Put all Data ZIPs beside Setup without extracting them. Use the same version for every part.");

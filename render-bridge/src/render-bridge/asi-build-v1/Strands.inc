@@ -35,6 +35,14 @@
 // vertex of the posed replacement when that is under strand_anchor world units (the root then sits on the sculpt's
 // surface), then by the replacement's ground lift and its foreground scale toward the eye.
 // strand_fix_alt=A-B,... (diagnostic) camera frames where strand_fix is flipped (same-run comparisons).
+// strand_own_colour=1 (29 Dec 2026, default 0): the strand is drawn in the colour the creature's bank gives its set. The set
+// holds three (neutral, evil, good: red at desc+8, green at +0x14, blue at +0x20) and the game blends them by the alignment at
+// desc+0x64 (0x847710), multiplies by its light and gives the result to every vertex. The renderer takes a vertex colour for
+// baked lighting and divides it by its largest component, which removes the light but also how dark the set is: the wolf's
+// grey tail (93,96,79) and near-black evil one (30,25,25) were both drawn almost white, the mandrill's black crest yellow. The
+// texture factor is not divided, so the un-lit colour goes there. strand_white (228, the tiger's whiskers, whose look the user
+// approved on 18 Dec 2026) is the component drawn as full white, so those stay as they were.
+// strand_own_colour_alt=A-B,... (diagnostic): camera frames where strand_own_colour is flipped.
 // strand_log=A-B (diagnostic) bridge frames: one line per strand draw (points, check, owner, anchor) and the strand
 // counters; with strand_fix=0 also whether the old path would refuse it and how many were held as interface.
 // 0 = the game's ribbon left to the old path (old).
@@ -49,6 +57,29 @@ static LONG repairFrom = 0;    // strand_repair_from=F (diagnostic): no repair b
 static int holdFrames = 150;
 static float holdMove = 3.f;
 static LONG altFrom[64] = {}, altTo[64] = {}; static int altCount = 0;
+static bool ownColour = false;   // strand_own_colour
+static float ownWhite = 228.f;   // strand_white
+static LONG ownAltFrom[64] = {}, ownAltTo[64] = {}; static int ownAltCount = 0;
+// strand colour begin (compiled by tools/tests/test_strand_colour.py)
+// rgb[channel][neutral, evil, good] and the alignment (-1 evil to 1 good): the game's blend, cut to a whole number as it
+// does, then scaled so that `white` is full and no component passes 255 (the hue is kept). Alpha 254: never a bridge mark.
+static unsigned long OwnColour(const long rgb[3][3], float alignment, float white) {
+    float a = alignment >= -1.f && alignment <= 1.f ? alignment : alignment > 1.f ? 1.f : alignment < -1.f ? -1.f : 0.f;   // NaN: 0
+    const int to = a < 0.f ? 1 : 2;
+    if (a < 0.f) a = -a;
+    float c[3], most = 0.f;
+    for (int k = 0; k < 3; ++k) {
+        const long v = long((1.f - a) * float(rgb[k][0]) + a * float(rgb[k][to]));
+        c[k] = float(v < 0 ? 0 : v > 255 ? 255 : v);
+        if (c[k] > most) most = c[k];
+    }
+    float s = white > 0.f ? 255.f / white : 1.f;
+    if (most * s > 255.f) s = 255.f / most;
+    unsigned long out = 0xFEul;
+    for (int k = 0; k < 3; ++k) out = (out << 8) | (unsigned long)(c[k] * s + .5f);
+    return out;
+}
+// strand colour end
 static LONG logFrom = 0, logTo = -1;
 static LONG poisonFrom = 0, poisonTo = -1;   // strand_test_nan=A-B (diagnostic, camera frames)
 static volatile LONG poisoned = 0;
@@ -64,6 +95,26 @@ static bool Now() {
         for (int k = 0; k < altCount; ++k) if (camera >= altFrom[k] && camera <= altTo[k]) { on = !on; break; }
     }
     return on;
+}
+static bool OwnColourNow() {
+    bool on = ownColour;
+    if (ownAltCount) {
+        const LONG camera = bw_capture::CameraFrameNow();
+        for (int k = 0; k < ownAltCount; ++k) if (camera >= ownAltFrom[k] && camera <= ownAltTo[k]) { on = !on; break; }
+    }
+    return on;
+}
+static void ReadRanges(const wchar_t* key, const wchar_t* configuration, LONG* from, LONG* to, int& count) {
+    wchar_t t[1024] = {};
+    GetPrivateProfileStringW(L"objects", key, L"", t, 1024, configuration);
+    count = 0;
+    for (wchar_t* q = t; *q && count < 64;) {
+        wchar_t* e = nullptr; const long a = wcstol(q, &e, 10);
+        if (e == q || *e != L'-') break;
+        const long b = wcstol(e + 1, &e, 10);
+        from[count] = a; to[count] = b; ++count;
+        q = e; while (*q == L',' || *q == L' ') ++q;
+    }
 }
 static bool LogNow() { return logTo >= logFrom && Frames >= logFrom && Frames <= logTo && LogFile; }
 static float ReadFloat(const wchar_t* key, float fallback, const wchar_t* configuration) {
@@ -88,16 +139,11 @@ static void Configure(const wchar_t* configuration) {
     repairFrom = LONG(GetPrivateProfileIntW(L"objects", L"strand_repair_from", 0, configuration));
     holdFrames = int(GetPrivateProfileIntW(L"objects", L"strand_hold", 150, configuration));
     holdMove = (std::max)(0.f, ReadFloat(L"strand_hold_move", 3.f, configuration));
-    wchar_t t[1024] = {};
-    GetPrivateProfileStringW(L"objects", L"strand_fix_alt", L"", t, 1024, configuration);
-    altCount = 0;
-    for (wchar_t* q = t; *q && altCount < 64;) {
-        wchar_t* e = nullptr; const long a = wcstol(q, &e, 10);
-        if (e == q || *e != L'-') break;
-        const long b = wcstol(e + 1, &e, 10);
-        altFrom[altCount] = a; altTo[altCount] = b; ++altCount;
-        q = e; while (*q == L',' || *q == L' ') ++q;
-    }
+    ownColour = GetPrivateProfileIntW(L"objects", L"strand_own_colour", 0, configuration) != 0;
+    ownWhite = (std::max)(1.f, ReadFloat(L"strand_white", 228.f, configuration));
+    ReadRanges(L"strand_own_colour_alt", configuration, ownAltFrom, ownAltTo, ownAltCount);
+    ReadRanges(L"strand_fix_alt", configuration, altFrom, altTo, altCount);
+    wchar_t t[128] = {};
     GetPrivateProfileStringW(L"objects", L"strand_log", L"", t, 128, configuration);
     wchar_t* e = nullptr;
     const long a = wcstol(t, &e, 10);
@@ -458,6 +504,13 @@ static bool Draw(IDirect3DDevice7* device, void* caller, const void* returnSlot,
         if (!i) { tl0[0] = p.diffuse; tl0[1] = p.specular; }
         if (tlColour) { colour[i] = p.diffuse; specular[i] = p.specular; }
     }
+    // strand_own_colour: only over the game's own MODULATE of the strand texture by the colour.
+    DWORD own = 0, colourOp = 0;
+    if (OwnColourNow() && SUCCEEDED(device->GetTextureStageState(0, D3DTSS_COLOROP, &colourOp)) && colourOp == D3DTOP_MODULATE) {
+        long sets[3][3] = {}; float alignment = 0.f;
+        if (SafeCopy(sets, reinterpret_cast<const void*>(uintptr_t(desc) + 8), sizeof(sets)) &&
+            SafeCopy(&alignment, reinterpret_cast<const void*>(uintptr_t(desc) + 0x64), 4)) own = DWORD(OwnColour(sets, alignment, ownWhite));
+    }
     if (log) {
         DWORD st[8] = {};
         device->GetRenderState(D3DRENDERSTATE_ALPHABLENDENABLE, &st[0]); device->GetRenderState(D3DRENDERSTATE_SRCBLEND, &st[1]);
@@ -465,8 +518,8 @@ static bool Draw(IDirect3DDevice7* device, void* caller, const void* returnSlot,
         device->GetRenderState(D3DRENDERSTATE_ZWRITEENABLE, &st[4]); device->GetTextureStageState(0, D3DTSS_COLOROP, &st[5]);
         device->GetTextureStageState(0, D3DTSS_ALPHAOP, &st[6]); device->GetRenderState(D3DRENDERSTATE_TEXTUREFACTOR, &st[7]);
         AcquireSRWLockExclusive(&LogLock);
-        fprintf(LogFile, "{\"event\":\"strand-colour\",\"frame\":%ld,\"self\":\"%08lx\",\"half\":%.4f,\"frame_colour\":\"%08lx\",\"tl\":[\"%08lx\",\"%08lx\"],\"blend\":%lu,\"src\":%lu,\"dst\":%lu,\"atest\":%lu,\"zwrite\":%lu,\"colorop\":%lu,\"alphaop\":%lu,\"tfactor\":\"%08lx\"}\n",
-            Frames, self, half, colour0, tl0[0], tl0[1], st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]);
+        fprintf(LogFile, "{\"event\":\"strand-colour\",\"frame\":%ld,\"self\":\"%08lx\",\"half\":%.4f,\"frame_colour\":\"%08lx\",\"tl\":[\"%08lx\",\"%08lx\"],\"blend\":%lu,\"src\":%lu,\"dst\":%lu,\"atest\":%lu,\"zwrite\":%lu,\"colorop\":%lu,\"alphaop\":%lu,\"tfactor\":\"%08lx\",\"own\":\"%08lx\"}\n",
+            Frames, self, half, colour0, tl0[0], tl0[1], st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], own);
         ReleaseSRWLockExclusive(&LogLock);
     }
     // The strip: XYZ | DIFFUSE | SPECULAR | TEX1.
@@ -539,6 +592,14 @@ static bool Draw(IDirect3DDevice7* device, void* caller, const void* returnSlot,
     if (FAILED(device->GetTransform(D3DTRANSFORMSTATE_WORLD, &savedWorld)) || FAILED(device->GetTransform(D3DTRANSFORMSTATE_VIEW, &savedView)) ||
         FAILED(device->GetTransform(D3DTRANSFORMSTATE_PROJECTION, &savedProjection)) || FAILED(device->GetRenderState(D3DRENDERSTATE_LIGHTING, &savedLighting)) ||
         FAILED(device->GetRenderState(D3DRENDERSTATE_CULLMODE, &savedCull))) return Refuse("device-query");
+    DWORD savedArg1 = 0, savedArg2 = 0, savedFactor = 0;
+    const bool ownSet = own && SUCCEEDED(device->GetTextureStageState(0, D3DTSS_COLORARG1, &savedArg1)) &&
+        SUCCEEDED(device->GetTextureStageState(0, D3DTSS_COLORARG2, &savedArg2)) && SUCCEEDED(device->GetRenderState(D3DRENDERSTATE_TEXTUREFACTOR, &savedFactor));
+    if (ownSet) {
+        device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_TFACTOR);
+        device->SetRenderState(D3DRENDERSTATE_TEXTUREFACTOR, own);
+    }
     D3DMATRIX identity = {}; identity._11 = identity._22 = identity._33 = identity._44 = 1.f;
     D3DMATRIX view = cpu.View(), projection = cpu.Projection();
     if (SUCCEEDED(device->SetTransform(D3DTRANSFORMSTATE_WORLD, &identity)) &&
@@ -556,6 +617,11 @@ static bool Draw(IDirect3DDevice7* device, void* caller, const void* returnSlot,
         device_state_cache::NoteTransform(device, D3DTRANSFORMSTATE_PROJECTION, savedProjection);
     device->SetRenderState(D3DRENDERSTATE_LIGHTING, savedLighting);
     device->SetRenderState(D3DRENDERSTATE_CULLMODE, savedCull);
+    if (ownSet) {
+        device->SetTextureStageState(0, D3DTSS_COLORARG1, savedArg1);
+        device->SetTextureStageState(0, D3DTSS_COLORARG2, savedArg2);
+        device->SetRenderState(D3DRENDERSTATE_TEXTUREFACTOR, savedFactor);
+    }
     (void)type;
     if (FAILED(result)) { result = S_OK; lastRefusal = "device-draw"; InterlockedIncrement(&refused); return true; }   // not repeated in screen space
     InterlockedIncrement(&drawn);

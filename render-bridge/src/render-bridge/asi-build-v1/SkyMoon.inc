@@ -165,17 +165,37 @@ static volatile LONG uploads = 0, copies = 0, skyDraws = 0;
 static volatile LONG swaps = 0, haloSwaps = 0, fallbacks = 0, misfits = 0, checks = 0;
 static double loadMs = 0.0, uploadMs = 0.0, checkMs = 0.0;
 static float lastFit = -1.f;
+// "BWMOON02" (30 Dec 2026, the public package) holds no 2001 picture: the source is the player's own weather.raw (RGB) and
+// weathera.raw (alpha). Missing or another size: the moon stays the game's.
+static bool PlayersAtlas() {
+    const size_t n = source.size();
+    std::vector<unsigned char> rgb(n * 3), alpha(n);
+    const wchar_t* names[2] = {L"Data\\Textures\\weather.raw", L"Data\\Textures\\weathera.raw"};
+    std::vector<unsigned char>* into[2] = {&rgb, &alpha};
+    for (int i = 0; i < 2; ++i) {
+        const std::wstring path = hires::GameFile(names[i]);
+        FILE* f = nullptr;
+        if (path.empty() || _wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return false;
+        const bool ok = fseek(f, 0, SEEK_END) == 0 && ftell(f) == long(into[i]->size()) && fseek(f, 0, SEEK_SET) == 0 &&
+            fread(into[i]->data(), 1, into[i]->size(), f) == into[i]->size();
+        fclose(f);
+        if (!ok) return false;
+    }
+    for (size_t i = 0; i < n; ++i) source[i] = DWORD(alpha[i]) << 24 | DWORD(rgb[i * 3]) << 16 | DWORD(rgb[i * 3 + 1]) << 8 | rgb[i * 3 + 2];
+    return true;
+}
 static void Load() {
     LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
     state = -1;
     FILE* f = nullptr;
     if (_wfopen_s(&f, file, L"rb") == 0 && f) {
         char magic[8] = {}; DWORD head[4] = {};
-        if (fread(magic, 1, 8, f) == 8 && !memcmp(magic, "BWMOON01", 8) && fread(head, 4, 4, f) == 4 &&
+        if (fread(magic, 1, 8, f) == 8 && (!memcmp(magic, "BWMOON01", 8) || !memcmp(magic, "BWMOON02", 8)) && fread(head, 4, 4, f) == 4 &&
             head[0] >= 16 && head[1] >= 16 && head[0] <= 4096 && head[1] <= 4096 && head[2] >= 16 && head[3] >= 16 && head[2] <= 1024 && head[3] <= 1024) {
             w = int(head[0]); h = int(head[1]); sw = int(head[2]); sh = int(head[3]);
             try { source.resize(size_t(sw) * sh); pixels.resize(size_t(w) * h); } catch (...) { source.clear(); pixels.clear(); }
-            if (!pixels.empty() && fread(source.data(), 4, source.size(), f) == source.size() && fread(pixels.data(), 4, pixels.size(), f) == pixels.size()) state = 1;
+            const bool have = !pixels.empty() && (magic[7] == '1' ? fread(source.data(), 4, source.size(), f) == source.size() : PlayersAtlas());
+            if (have && fread(pixels.data(), 4, pixels.size(), f) == pixels.size()) state = 1;
         }
         fclose(f);
     }

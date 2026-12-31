@@ -1,4 +1,4 @@
-"""Build the x86 neutral bridge with separately supplied terrain headers and table maps."""
+"""Build the x86 neutral bridge with separately supplied terrain headers and temple map marks."""
 import argparse
 import os
 from pathlib import Path
@@ -20,7 +20,7 @@ HOST = ("terrain-boundary-experiment/TerrainBoundaryAdapter.cpp",
         "terrain-live-metadata-v6/CellDispatch.cpp", "terrain-live-metadata-v6/CloneArena.cpp",
         "terrain-live-metadata-v6/EntryAdmission.cpp", "terrain-live-metadata-v6/LiveHost.cpp",
         "capture/CaptureHook.cpp", "capture/MovieHook.cpp")
-LIBS = "dxguid psapi bcrypt user32 gdi32 d3d11 dxgi ole32 oleaut32 mfplat mfuuid"
+LIBS = "dxguid psapi bcrypt user32 gdi32 d3d11 dxgi ole32 oleaut32 mfplat mfuuid wmcodecdspuuid winmm"
 
 
 def compile_sources(headers, maps, out, syntax_only):
@@ -46,7 +46,7 @@ def compile_units(headers, maps, out, syntax_only):
     if syntax_only:
         print("PASS bridge syntax")
         return
-    subprocess.run(["rc.exe", "/nologo", "/i", maps, "/fo", "TableMaps.res", BRIDGE / "TableMaps.rc"],
+    subprocess.run(["rc.exe", "/nologo", "/i", maps, "/fo", "TableMaps.res", BRIDGE / "TableMarks.rc"],
                    cwd=out, check=True)
     exports = BRIDGE / "terrain-live-metadata-v6/TerrainMetadata.def"
     subprocess.run(["link.exe", "/nologo", "/DLL", "/WX", "/DEF:" + str(exports), "/OUT:RenderBridge.asi",
@@ -88,7 +88,7 @@ def main():
     if not args.output or not args.maps:
         p.error("A full build needs --maps and --output")
     maps, out = external(args.maps), external(args.output)
-    resources = (BRIDGE / "TableMaps.rc").read_text(encoding="utf-8")
+    resources = (BRIDGE / "TableMarks.rc").read_text(encoding="utf-8")
     require(maps, re.findall(r'RCDATA\s+"([^"]+)"', resources))
     out.mkdir()
     compile_sources(headers, maps, out, False)

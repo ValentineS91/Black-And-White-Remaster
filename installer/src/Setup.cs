@@ -152,6 +152,7 @@ namespace RemasterSetup
     {
         internal string Rel;
         internal bool Exact;
+        internal bool Optional;
         internal long Bytes;
         internal string Sha256;
     }
@@ -173,7 +174,7 @@ namespace RemasterSetup
     }
 
     // required-game-files (BWREQ1), written by Build-EnhancedPackage.py --player-game-files:
-    //   FILE exact|present <bytes> <sha256> <path in game folder>     copied from the player's folder
+    //   FILE exact|present|optional <bytes> <sha256> <path in game folder>     copied from the player's folder
     //   PATCH <path> <target bytes> <target sha256>                    then one or more:
     //   BASE <bytes> <sha256> <origin>                                 a player file this patch applies to
     //   RANGE <offset> <hex bytes>                                     bytes written over that base
@@ -214,11 +215,12 @@ namespace RemasterSetup
                     {
                         r.Product = p[1];
                     }
-                    else if (p[0] == "FILE" && p.Length == 5 && (p[1] == "exact" || p[1] == "present"))
+                    else if (p[0] == "FILE" && p.Length == 5 && (p[1] == "exact" || p[1] == "present" || p[1] == "optional"))
                     {
                         RequiredFile f = new RequiredFile
                         {
                             Exact = p[1] == "exact",
+                            Optional = p[1] == "optional",
                             Bytes = long.Parse(p[2], CultureInfo.InvariantCulture),
                             Sha256 = p[3].ToLowerInvariant(),
                             Rel = PayloadManifest.NormalizeRelativePath(p[4])
@@ -363,36 +365,67 @@ namespace RemasterSetup
         // Every problem with the player's folder, as lines for the user. Empty when the folder can be used.
         internal List<string> Check(string gameDir)
         {
+            return Examine(gameDir, null, null);
+        }
+
+        // The same check, with progress and one report entry per file: what is needed and what was found.
+        internal List<string> Examine(string gameDir, Action<int, int, string> onProgress, List<string> report)
+        {
             List<string> problems = new List<string>();
+            int total = Files.Count + Patches.Count, done = 0;
+            Action<string> step = rel =>
+            {
+                done++;
+                if (onProgress != null && (done == total || done % 25 == 0)) onProgress(done, total, "Checking " + rel);
+            };
             foreach (RequiredFile f in Files)
             {
                 string p = Path.Combine(gameDir, f.Rel.Replace('/', '\\'));
-                if (!File.Exists(p))
-                {
-                    problems.Add("missing: " + f.Rel);
-                }
-                else if (f.Exact && (new FileInfo(p).Length != f.Bytes || InstallerCore.ComputeSha256(p) != f.Sha256))
-                {
-                    problems.Add("different version: " + f.Rel);
-                }
+                bool there = File.Exists(p);
+                long size = there ? new FileInfo(p).Length : 0;
+                string sha = there && f.Exact && (size == f.Bytes || report != null) ? InstallerCore.ComputeSha256(p) : null;
+                string problem = !there ? (f.Optional ? null : "missing")
+                    : f.Exact && (size != f.Bytes || sha != f.Sha256) ? "different version" : null;
+                if (problem != null) problems.Add(problem + ": " + f.Rel);
+                if (report != null) report.Add(Entry(problem, f.Rel, f.Optional ? "not needed to play" : f.Exact ? null : "any version is fine",
+                    there, size, sha, new[] { new KeyValuePair<long, string>(f.Bytes, f.Sha256) }));
+                step(f.Rel);
             }
             foreach (FilePatch fp in Patches)
             {
                 string p = Path.Combine(gameDir, fp.Rel.Replace('/', '\\'));
-                if (!File.Exists(p))
-                {
-                    problems.Add("missing: " + fp.Rel);
-                }
-                else
-                {
-                    string sha = InstallerCore.ComputeSha256(p);
-                    if (sha != fp.TargetSha256 && !fp.Bases.Any(b => b.Sha256 == sha))
-                    {
-                        problems.Add("not a supported version: " + fp.Rel);
-                    }
-                }
+                bool there = File.Exists(p);
+                string sha = there ? InstallerCore.ComputeSha256(p) : null;
+                string problem = !there ? "missing"
+                    : sha != fp.TargetSha256 && !fp.Bases.Any(b => b.Sha256 == sha) ? "not a supported version" : null;
+                if (problem != null) problems.Add(problem + ": " + fp.Rel);
+                if (report != null) report.Add(Entry(problem, fp.Rel, null, there, there ? new FileInfo(p).Length : 0, sha,
+                    fp.Bases.Select(b => new KeyValuePair<long, string>(b.Bytes, b.Sha256))));
+                step(fp.Rel);
             }
             return problems;
+        }
+
+        private static string Entry(string problem, string rel, string note, bool there, long size, string sha,
+            IEnumerable<KeyValuePair<long, string>> needed)
+        {
+            string line = (problem == null ? "ok" : problem.ToUpperInvariant()) + "\t" + rel + (note == null ? "" : "\t(" + note + ")");
+            if (problem == null) return line;
+            foreach (var n in needed) line += "\r\n\tneeded\t" + n.Key + " bytes\t" + n.Value;
+            return line + (there ? "\r\n\tfound\t" + size + " bytes\t" + sha : "");
+        }
+
+        // True when this folder's game program is a version the patch knows. Quick: one file.
+        internal bool KnowsProgram(string gameDir)
+        {
+            foreach (FilePatch fp in Patches)
+            {
+                string p = Path.Combine(gameDir, fp.Rel.Replace('/', '\\'));
+                if (!File.Exists(p)) return false;
+                string sha = InstallerCore.ComputeSha256(p);
+                if (sha != fp.TargetSha256 && !fp.Bases.Any(b => b.Sha256 == sha)) return false;
+            }
+            return true;
         }
 
         internal string Explain(string gameDir, List<string> problems)
@@ -408,7 +441,14 @@ namespace RemasterSetup
             {
                 sb.Append("  ... and ").Append(problems.Count - 10).Append(" more.\n");
             }
-            sb.Append("\nInstall the official patches 1.1 and 1.2 and then the unofficial patch 1.42 into that folder, or choose another folder, and run Setup again. Nothing was installed and your Black & White folder was not changed.");
+            int audio = problems.Count(pr => pr.StartsWith("missing: Audio/", StringComparison.OrdinalIgnoreCase));
+            if (audio > 0)
+            {
+                sb.Append("\nThe original installer leaves the music on the disc. Copy the Audio folder from your Black & White disc into that folder (choose Yes if Windows asks to merge).\n");
+            }
+            sb.Append(audio == problems.Count ? "\nThen run Setup again."
+                : "\nInstall the official patches 1.1 and 1.2 and then the unofficial patch 1.42 into that folder, or choose another folder, and run Setup again.");
+            sb.Append(" Nothing was installed and your Black & White folder was not changed.");
             return sb.ToString();
         }
 
@@ -447,6 +487,7 @@ namespace RemasterSetup
             foreach (RequiredFile f in Files)
             {
                 string src = Path.Combine(gameDir, f.Rel.Replace('/', '\\'));
+                if (f.Optional && !File.Exists(src)) { done++; continue; }
                 string rel = "game/" + f.Rel;
                 string dst = Path.GetFullPath(Path.Combine(fullTarget, rel.Replace('/', '\\')));
                 if (!dst.StartsWith(fullTarget + "\\", StringComparison.OrdinalIgnoreCase))
@@ -512,7 +553,8 @@ namespace RemasterSetup
     // written; after extraction every file is hashed against payload.manifest, exactly as the ZIP path does.
     internal static class SevenZip
     {
-        private static string Run(string exe, string args, out string stderr)
+        // onPercent gets 7-Zip's own progress ("37"), for calls made with -bso0 -bsp1. Nothing is returned then.
+        private static string Run(string exe, string args, out string stderr, Action<string> onPercent = null)
         {
             ProcessStartInfo psi = new ProcessStartInfo
             {
@@ -527,7 +569,20 @@ namespace RemasterSetup
             using (Process p = Process.Start(psi))
             {
                 Task<string> err = p.StandardError.ReadToEndAsync();
-                string output = p.StandardOutput.ReadToEnd();
+                string output = onPercent == null ? p.StandardOutput.ReadToEnd() : "";
+                if (onPercent != null)
+                {
+                    StringBuilder text = new StringBuilder();
+                    char[] part = new char[256];
+                    string last = null;
+                    for (int n; (n = p.StandardOutput.Read(part, 0, part.Length)) > 0;)
+                    {
+                        text.Append(part, 0, n);
+                        Match m = Regex.Match(text.ToString(), @"\r *([0-9]{1,3})%", RegexOptions.RightToLeft);
+                        if (m.Success && m.Groups[1].Value != last) onPercent(last = m.Groups[1].Value);
+                        if (text.Length > 1024) text.Remove(0, text.Length - 512);
+                    }
+                }
                 p.WaitForExit();
                 stderr = err.Result;
                 if (p.ExitCode != 0)
@@ -592,7 +647,8 @@ namespace RemasterSetup
             }
             if (onProgress != null) onProgress(0, total, "Unpacking payload.7z ...");
             string stderr;
-            Run(exe, "x -y -aoa -sccUTF-8 -bso0 -bsp0 -mmt=on -o\"" + fullTarget + "\" \"" + archive + "\"", out stderr);
+            Run(exe, "x -y -aoa -sccUTF-8 -bso0 -bsp1 -mmt=on -o\"" + fullTarget + "\" \"" + archive + "\"", out stderr,
+                percent => { if (onProgress != null) onProgress(0, total, "Unpacking payload.7z, " + percent + "% ..."); });
 
             int verified = 0;
             string failure = null;
@@ -641,6 +697,27 @@ namespace RemasterSetup
             }
         }
 
+        // For the large downloads: the same digest, reporting whole percentages as it reads.
+        internal static string ComputeSha256(string path, Action<int> onPercent)
+        {
+            using (FileStream fs = File.OpenRead(path))
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] buffer = new byte[4 * 1024 * 1024];
+                long length = fs.Length, done = 0;
+                int read, last = -1;
+                while ((read = fs.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    sha.TransformBlock(buffer, 0, read, null, 0);
+                    done += read;
+                    int percent = (int)(done * 100 / length);
+                    if (percent != last && onPercent != null) onPercent(last = percent);
+                }
+                sha.TransformFinalBlock(new byte[0], 0, 0);
+                return BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
+            }
+        }
+
         [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
         private static extern bool GetDiskFreeSpaceEx(string folder, out ulong available, out ulong total, out ulong free);
 
@@ -670,7 +747,8 @@ namespace RemasterSetup
                 if (req != null)
                 {
                     foreach (RequiredFile file in req.Files)
-                        bytes += new FileInfo(Path.Combine(gameDir, file.Rel)).Length + 8192L;
+                        if (!file.Optional || File.Exists(Path.Combine(gameDir, file.Rel)))
+                            bytes += new FileInfo(Path.Combine(gameDir, file.Rel)).Length + 8192L;
                     foreach (FilePatch patch in req.Patches) bytes += patch.TargetBytes + 8192L;
                 }
                 return bytes;
@@ -696,12 +774,36 @@ namespace RemasterSetup
 
         private const string Marker = "INCOMPLETE.txt";
 
+        // Folders the current installation has started and not finished. Setup never deletes them itself.
+        private static string unfinishedStage, unfinishedTarget;
+
+        // Added to every failure message. Empty when Setup stopped before writing, or after finishing the copy.
+        internal static string LeftoverNote()
+        {
+            string note = "";
+            if (unfinishedStage != null && File.Exists(Path.Combine(unfinishedStage, Marker)))
+            {
+                long bytes = 0;
+                try { bytes = new DirectoryInfo(unfinishedStage).EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                note = "\n\nSetup left an unfinished copy here" + (bytes < 1024 * 1024 ? "" : " (" +
+                    (bytes / 1073741824.0).ToString("N1", CultureInfo.CurrentCulture) + " GB)") + ":\n" + unfinishedStage +
+                    "\nIt will not run and nothing needs it. You can delete that folder.";
+            }
+            if (unfinishedTarget != null && File.Exists(Path.Combine(unfinishedTarget, Marker)))
+                note += "\n\nSetup had also started to fill the folder you chose:\n" + unfinishedTarget +
+                    "\nIf nothing of your own is in it you can delete its contents, or choose another folder.";
+            return note;
+        }
+
         private static string BeginStage(string destination)
         {
             string stage = Path.Combine(Directory.GetParent(destination).FullName,
                 "BW-partial-" + Guid.NewGuid().ToString("N").Substring(0, 16));
             if (Directory.Exists(stage) || File.Exists(stage)) throw new IOException("Staging folder in use.");
             Directory.CreateDirectory(stage);
+            unfinishedStage = stage;
             using (var marker = OpenWarning(stage)) { WriteWarning(marker); }
             return stage;
         }
@@ -715,18 +817,44 @@ namespace RemasterSetup
         {
             marker.WriteLine("Incomplete installation. Do not launch anything in this folder.");
             marker.WriteLine("Wait for Setup and 7-Zip to exit. Retry Setup in a fresh destination.");
-            marker.WriteLine("Check for personal files before removing this folder.");
+            marker.WriteLine("You can then delete a folder named BW-partial-... Check any other folder for personal files first.");
             marker.Flush();
         }
 
-        private static void Publish(string stage, string destination, bool existing, string launcher)
+        // How long the last step waits for another program to let go of the new files. Tests shorten it.
+        internal static int BusyWait = 120000;
+
+        // A virus scanner or the search index can hold files that were just written. That passes, and a full
+        // install should not be lost to it. A destination someone else has created is never waited for.
+        private static void WhenFree(string destination, Action waiting, Action step)
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
+            {
+                try { step(); return; }
+                catch (Exception error)
+                {
+                    int code = error.HResult & 0xffff; // 5 access denied, 32 and 33 in use
+                    if (!(error is UnauthorizedAccessException || error is IOException) || (code != 5 && code != 32 && code != 33) ||
+                        Directory.Exists(destination) || File.Exists(destination)) throw;
+                    if (clock.ElapsedMilliseconds >= BusyWait)
+                        throw new IOException("Everything was copied, but another program is still using the new files, so Setup could not finish. " +
+                            "This is often the virus scanner. Wait a few minutes, close any window showing the folder, then run Setup again.\n\n" +
+                            error.Message, error.HResult);
+                }
+                if (waiting != null) waiting();
+                System.Threading.Thread.Sleep(250);
+            }
+        }
+
+        private static void Publish(string stage, string destination, bool existing, string launcher, Action waiting)
         {
             CheckDestination(destination);
             if (!existing)
             {
                 // A directory created by someone else during extraction must win the race.
-                Directory.Move(stage, destination);
-                File.Delete(Path.Combine(destination, Marker));
+                WhenFree(destination, waiting, () => Directory.Move(stage, destination));
+                WhenFree(null, waiting, () => File.Delete(Path.Combine(destination, Marker)));
                 return;
             }
             // Keep an existing empty directory and its ACLs. Never replace a conflicting entry.
@@ -736,20 +864,22 @@ namespace RemasterSetup
             // CreateNew refuses a late conflict. A failed move leaves both warnings in place.
             using (var warning = OpenWarning(destination))
             {
+                unfinishedTarget = destination;
                 WriteWarning(warning);
                 foreach (string item in Directory.GetFileSystemEntries(stage))
                 {
                     if (String.Equals(item, play, StringComparison.OrdinalIgnoreCase) ||
                         Path.GetFileName(item) == Marker) continue;
                     string dest = Path.Combine(destination, Path.GetFileName(item));
-                    if (Directory.Exists(item)) Directory.Move(item, dest);
-                    else File.Move(item, dest);
+                    if (Directory.Exists(item)) WhenFree(dest, waiting, () => Directory.Move(item, dest));
+                    else WhenFree(dest, waiting, () => File.Move(item, dest));
                 }
-                File.Move(play, Path.Combine(destination, launcher));
+                string playDest = Path.Combine(destination, launcher);
+                WhenFree(playDest, waiting, () => File.Move(play, playDest));
             }
-            File.Delete(Path.Combine(destination, Marker));
-            File.Delete(Path.Combine(stage, Marker));
-            Directory.Delete(stage, false);
+            WhenFree(null, waiting, () => File.Delete(Path.Combine(destination, Marker)));
+            WhenFree(null, waiting, () => File.Delete(Path.Combine(stage, Marker)));
+            WhenFree(null, waiting, () => Directory.Delete(stage, false));
         }
 
         internal static void CreateShortcut(string shortcutPath, string targetPath, string workingDir, string description)
@@ -767,6 +897,65 @@ namespace RemasterSetup
             scType.InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { workingDir });
             scType.InvokeMember("Description", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { description });
             scType.InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, shortcut, null);
+        }
+
+        internal const string ReportName = "file-check.txt";
+
+        // Beside Setup, or in the temporary folder if that cannot be written. Null when neither works.
+        private static string SaveReport(string sourceDir, string gameDir, string product, string downloads, List<string> problems, List<string> files)
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string shown = home.Length > 3 && gameDir.StartsWith(home + "\\", StringComparison.OrdinalIgnoreCase)
+                ? "(your Windows user folder)" + gameDir.Substring(home.Length) : gameDir;
+            var lines = new List<string>
+            {
+                ProductTitle + ": file check, " + DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture),
+                "Game folder: " + shown,
+                "Needed: " + product
+            };
+            if (downloads != null) lines.Add("Downloads: " + downloads);
+            lines.Add("Game files: " + (problems.Count == 0 ? "all right" : problems.Count + " to put right"));
+            lines.Add("");
+            lines.AddRange(files.Where(f => !f.StartsWith("ok\t", StringComparison.Ordinal)));
+            lines.AddRange(files.Where(f => f.StartsWith("ok\t", StringComparison.Ordinal)));
+            foreach (string dir in new[] { sourceDir, Path.GetTempPath() })
+            {
+                try
+                {
+                    string path = Path.Combine(dir, ReportName);
+                    File.WriteAllLines(path, lines, new UTF8Encoding(true));
+                    return path;
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            return null;
+        }
+
+        // Checks what an installation would read: the downloads and the player's own game. Installs nothing and
+        // writes only the report. True when Setup can go ahead.
+        internal static bool CheckFiles(string sourceDir, string gameDir, Action<int, int, string> onProgress, out string message)
+        {
+            GameRequirements req = GameRequirements.Load(Path.Combine(sourceDir, GameRequirements.FileName));
+            gameDir = GameRequirements.NormalizeGameDir(gameDir);
+            if (gameDir == null || !File.Exists(Path.Combine(gameDir, "runblack.exe")))
+            {
+                message = "Choose the Black & White folder that contains runblack.exe first.";
+                return false;
+            }
+            string downloads = null;
+            try { NexusParts.Find(sourceDir, Path.Combine(sourceDir, "payload.manifest"), null, onProgress); }
+            catch (InvalidDataException e) { downloads = e.Message; }
+            var files = new List<string>();
+            List<string> problems = req.Examine(gameDir, onProgress, files);
+            string saved = SaveReport(sourceDir, gameDir, req.Product, downloads ?? "complete and undamaged", problems, files);
+            string where = saved == null ? "" : "\n\nThe full list is in:\n" + saved;
+            message = (downloads == null ? "The downloads are complete and undamaged." : "The downloads are not ready:\n" + downloads) + "\n\n" +
+                (problems.Count == 0
+                    ? "Your Black & White files are the right ones (" + files.Count.ToString("N0", CultureInfo.CurrentCulture) + " checked)." +
+                      (downloads == null ? " You can install." : "") + "\n\nNothing was installed or changed."
+                    : req.Explain(gameDir, problems)) + where;
+            return downloads == null && problems.Count == 0;
         }
 
         internal static bool NeedsGameFolder(string sourceDir)
@@ -799,6 +988,7 @@ namespace RemasterSetup
             Action<int, int, string> onProgress,
             Action<string> beforePublish = null, long extraBytes = 0)
         {
+            unfinishedStage = unfinishedTarget = null;
             string manifestPath = Path.Combine(sourceDir, "payload.manifest");
             string uninstallerSrc = Path.Combine(sourceDir, UninstallerName);
 
@@ -824,6 +1014,7 @@ namespace RemasterSetup
                 }
             }
 
+            if (String.IsNullOrWhiteSpace(targetDir)) throw new IOException("Choose an installation folder.");
             string fullTarget = Path.GetFullPath(targetDir).TrimEnd('\\', '/');
 
             // Original game files come from the player's own install: check all of them before writing anything.
@@ -854,15 +1045,16 @@ namespace RemasterSetup
                 {
                     throw new GameFilesException("Install the Enhanced edition into a folder of its own, outside your Black & White folder:\n" + gameDir);
                 }
-                List<string> problems = req.Check(gameDir);
+                var files = new List<string>();
+                List<string> problems = req.Examine(gameDir, onProgress, files);
                 if (problems.Count > 0)
                 {
-                    throw new GameFilesException(req.Explain(gameDir, problems));
+                    string saved = SaveReport(sourceDir, gameDir, req.Product, null, problems, files);
+                    throw new GameFilesException(req.Explain(gameDir, problems) + (saved == null ? "" : "\n\nThe full list is in:\n" + saved));
                 }
             }
 
             // Never overlay Classic, a previous Enhanced build, or a user's unrelated files.
-            if (String.IsNullOrWhiteSpace(targetDir)) throw new IOException("Choose an installation folder.");
             CheckDestination(fullTarget);
             if (manifest.Files.ContainsKey(Marker) || manifest.Files.ContainsKey("install-manifest.txt") ||
                 manifest.Files.ContainsKey(UninstallerName) || manifest.LauncherRelPath.Contains("/"))
@@ -1045,7 +1237,9 @@ namespace RemasterSetup
 
             File.WriteAllLines(Path.Combine(fullTarget, "install-manifest.txt"), installManifestLines, new UTF8Encoding(false));
             if (beforePublish != null) beforePublish(fullTarget);
-            Publish(fullTarget, destination, existingTarget, manifest.LauncherRelPath);
+            Publish(fullTarget, destination, existingTarget, manifest.LauncherRelPath, () => {
+                if (onProgress != null) onProgress(1, 1, "Waiting for another program, such as the virus scanner, to finish with the files ...");
+            });
             fullTarget = destination;
             installedUninstaller = Path.Combine(fullTarget, UninstallerName);
             string launcherFull = Path.Combine(fullTarget, manifest.LauncherRelPath.Replace('/', '\\'));
@@ -1174,6 +1368,11 @@ namespace RemasterSetup
                 return g;
             };
 
+            // An icon the player lacks and a readme of another edition must not stop a good copy.
+            req.Insert(2, "FILE\toptional\t9\t" + ShaOf(Encoding.UTF8.GetBytes("RIP ICON.")) + "\tblack.ico");
+            req.Insert(3, "FILE\toptional\t9\t" + ShaOf(Encoding.UTF8.GetBytes("RIP TEXT.")) + "\treadme.txt");
+            File.WriteAllLines(Path.Combine(pkgDir, GameRequirements.FileName), req, new UTF8Encoding(false));
+
             // 5. Happy path from the fan 1.42 exe, with a speech bank that differs from the RIP's (policy present).
             byte[] cdSpeech = Encoding.UTF8.GetBytes("CD SPEECH BANK, LONGER");
             string game = makeGame("player-fan142", fanExe, cdSpeech);
@@ -1186,6 +1385,26 @@ namespace RemasterSetup
             if (withGame - payloadOnly != cdSpeech.Length + data.Length + targetExe.Length + 3L * 8192)
                 throw new Exception("Owned files omitted or wrong size charged.");
             log.Add("PASS disk estimate counts actual speech bank, original data and final patched executable");
+            // The check on its own: right files, then one missing and one changed, listed in full, nothing else written.
+            string said;
+            if (!CheckFiles(pkgDir, game, null, out said) || !said.Contains("are the right ones"))
+                throw new Exception("File check refused a good game: " + said);
+            string script = Path.Combine(game, "Scripts", "Land1.txt"), bank = Path.Combine(game, "Audio", "Dialogue", "speech.sad");
+            File.WriteAllText(script, "ANOTHER EDITION");
+            File.Delete(bank);
+            string listed = Path.Combine(pkgDir, ReportName);
+            if (CheckFiles(pkgDir, game, null, out said) || !said.Contains("different version: Scripts/Land1.txt") ||
+                !said.Contains("missing: Audio/Dialogue/speech.sad") || !File.ReadAllText(listed).Contains(ShaOf(data)) ||
+                !File.ReadAllText(listed).Contains(ComputeSha256(script)))
+                throw new Exception("File check missed a wrong file: " + said);
+            if (!said.Contains("Copy the Audio folder") || !said.Contains("official patches"))
+                throw new Exception("File check gave incomplete advice: " + said);
+            File.WriteAllBytes(script, data);
+            if (CheckFiles(pkgDir, game, null, out said) || !said.Contains("Copy the Audio folder") || said.Contains("official patches"))
+                throw new Exception("File check gave the wrong advice for missing music: " + said);
+            File.WriteAllBytes(bank, cdSpeech);
+            before = Snapshot(game);
+            log.Add("PASS file check names missing and different files with their checksums, ignores readmes and icons, installs nothing");
             string installDir = Path.Combine(root, "install-player");
             Install(pkgDir, installDir, game, false, false, false, null, null, null);
             if (ComputeSha256(Path.Combine(installDir, "game", "runblack.exe")) != ShaOf(targetExe) ||
@@ -1649,6 +1868,7 @@ namespace RemasterSetup
                 catch (IOException error) { insufficient = error.Message.Contains("Insufficient free space"); }
                 if (!insufficient || touched || Directory.Exists(low) || Directory.GetDirectories(root, "BW-partial-*").Length != stages)
                     throw new Exception("Low-space check wrote into the destination.");
+                if (LeftoverNote() != "") throw new Exception("Reported an unfinished folder that does not exist.");
                 log.Add("PASS exact space boundary, overflow and low migration space rejected before extraction");
 
                 string race = Path.Combine(root, "new-target-race");
@@ -1669,6 +1889,23 @@ namespace RemasterSetup
                     !File.Exists(Path.Combine(empty, "install-manifest.txt")) || File.Exists(Path.Combine(empty, Marker)))
                     throw new Exception("Existing empty destination incomplete.");
                 log.Add("PASS empty Unicode destination, competing file preserved before promotion");
+                foreach (bool exists in new[] { false, true })
+                {
+                    // Another program holds a new file for a moment: Setup waits, says so and finishes.
+                    string busy = Path.Combine(root, exists ? "busy-existing" : "busy-new");
+                    if (exists) Directory.CreateDirectory(busy);
+                    int waits = 0;
+                    Install(pkgDir, busy, null, false, false, false, null, null,
+                        (n, t, text) => { if (text.StartsWith("Waiting for another program")) waits++; }, stage => {
+                            FileStream scanner = File.OpenRead(Path.Combine(stage, testManifest.LauncherRelPath));
+                            new System.Threading.Timer(x => scanner.Dispose(), null, 1200, System.Threading.Timeout.Infinite);
+                        });
+                    if (waits < 2 || !File.Exists(Path.Combine(busy, testManifest.LauncherRelPath)) || File.Exists(Path.Combine(busy, Marker)) ||
+                        !File.Exists(Path.Combine(busy, "install-manifest.txt")) || LeftoverNote() != "")
+                        throw new Exception("A file held for a moment stopped the installation.");
+                }
+                log.Add("PASS files held for a moment by another program: waited, then finished in a new and an existing folder");
+                BusyWait = 1500;
                 string interrupted = Path.Combine(root, "locked-launcher");
                 Directory.CreateDirectory(interrupted);
                 string abandoned = null;
@@ -1680,7 +1917,7 @@ namespace RemasterSetup
                         held = File.OpenRead(Path.Combine(stage, testManifest.LauncherRelPath));
                     });
                 }
-                catch (IOException error) { stopped = (error.HResult & 0xffff) == 32; }
+                catch (IOException error) { stopped = (error.HResult & 0xffff) == 32 && error.Message.Contains("virus scanner"); }
                 finally { if (held != null) held.Dispose(); }
                 if (!stopped || File.Exists(Path.Combine(interrupted, testManifest.LauncherRelPath)) ||
                     !File.Exists(Path.Combine(interrupted, "install-manifest.txt")) ||
@@ -1688,10 +1925,14 @@ namespace RemasterSetup
                     !File.ReadAllText(Path.Combine(interrupted, Marker)).Contains("Do not launch") ||
                     !File.ReadAllText(Path.Combine(abandoned, Marker)).Contains("Do not launch"))
                     throw new Exception("Partial publication left an unmarked folder.");
+                if (!LeftoverNote().Contains(abandoned) || !LeftoverNote().Contains("can delete that folder") ||
+                    !LeftoverNote().Contains(interrupted))
+                    throw new Exception("The failure message does not name the unfinished folders.");
                 log.Add("PASS locked launcher leaves both stage and existing destination marked incomplete");
 
                 // 1. Happy-path install + verify.
                 Install(pkgDir, installDir, true, true, false, desktopDir, startMenuDir, null);
+                if (LeftoverNote() != "") throw new Exception("Reported a finished installation as unfinished.");
                 foreach (var kv in syntheticFiles)
                 {
                     string p = Path.Combine(installDir, kv.Key.Replace('/', '\\'));
@@ -1941,6 +2182,16 @@ namespace RemasterSetup
                 ? path.Substring(1, path.Length - 2) : path;
         }
 
+        // What is wrong with a typed install folder, or null. "Games" alone would land beside Setup.
+        internal static string Problem(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) return "Choose an install folder first. Type a full path or use Browse.";
+            string root;
+            try { root = Path.GetPathRoot(path); }
+            catch (ArgumentException) { return "This folder name has characters Windows does not allow:\n" + path; }
+            return root.Length < 3 ? "Give the full path of the install folder, for example D:\\Games\\Black & White RTX." : null;
+        }
+
         // New destinations may have several path components yet to create.
         private static string StartFolder(string input)
         {
@@ -2116,6 +2367,27 @@ namespace RemasterSetup
                 }
                 ClientSize = new Size(ClientSize.Width, ClientSize.Height + shift);
                 List<string> found = GameRequirements.DetectGameFolders();
+                if (found.Count > 1)
+                {
+                    // Offer a copy whose game program is a supported version before any other.
+                    try
+                    {
+                        GameRequirements known = GameRequirements.Load(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, GameRequirements.FileName));
+                        found = found.OrderBy(f => known.KnowsProgram(f) ? 0 : 1).ToList();
+                    }
+                    catch (Exception) { }
+                }
+                _checkBtn = new Button
+                {
+                    TabIndex = 7,
+                    Text = "&Check my files",
+                    AccessibleName = "Check the downloads and the original game without installing",
+                    Location = new Point(16, 212 + shift),
+                    Size = new Size(130, 30)
+                };
+                _checkBtn.Click += OnCheckClick;
+                Controls.Add(_checkBtn);
+                _installBtn.TabIndex = 8;
                 Label gameLabel = new Label
                 {
                     UseMnemonic = false,
@@ -2143,16 +2415,56 @@ namespace RemasterSetup
                 const string originalTitle = "Select the Black & White folder containing runblack.exe";
                 _gameBrowseBtn.Click += (s, e) => InstallerFolders.Browse(this, _gameBox, originalTitle);
                 Controls.AddRange(new Control[] { gameLabel, _gameBox, _gameBrowseBtn });
-                _status.Text = "Ready. Setup checks your Black & White files first, then verifies every file with SHA-256.";
+                _status.Text = "Ready. Setup checks the files first, then verifies each one as it installs.";
             }
         }
 
         private TextBox _gameBox;
         private Button _gameBrowseBtn;
+        private Button _checkBtn = null; // Only in the Setup for owners of the game.
+
+        private void ShowProgress(int done, int total, string rel)
+        {
+            int pct = total > 0 ? (int)((done * 100L) / total) : 100;
+            BeginInvoke((Action)(() =>
+            {
+                _progress.Value = Math.Min(100, Math.Max(0, pct));
+                _status.Text = rel.StartsWith("Checking ", StringComparison.Ordinal) ? rel
+                    : string.Format(CultureInfo.InvariantCulture, "Installing ({0}/{1}): {2}", done, total, rel);
+            }));
+        }
+
+        private async void OnCheckClick(object sender, EventArgs e)
+        {
+            string gameDir = InstallerFolders.Read(_gameBox.Text), message = null;
+            foreach (Control c in Controls) if (c is Button || c is TextBox || c is CheckBox) c.Enabled = false;
+            _status.Text = "Checking the downloads and your Black & White files ...";
+            _progress.Value = 0;
+            bool good = false;
+            try
+            {
+                good = await Task.Run(() => InstallerCore.CheckFiles(AppDomain.CurrentDomain.BaseDirectory, gameDir, ShowProgress, out message));
+            }
+            catch (Exception ex) { message = "The check could not finish:\n" + ex.Message; }
+            if (IsDisposed) return;
+            _progress.Value = good ? 100 : 0;
+            _status.Text = good ? "Every needed file is right. Ready to install." : "Some files need attention before you install.";
+            MessageBox.Show(this, message, InstallerCore.ProductTitle, MessageBoxButtons.OK, good ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            ReenableInputs();
+        }
 
         private async void OnInstallClick(object sender, EventArgs e)
         {
+            string problem = InstallerFolders.Problem(InstallerFolders.Read(_pathBox.Text));
+            if (problem != null)
+            {
+                MessageBox.Show(this, problem, InstallerCore.ProductTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                _pathBox.Focus();
+                return;
+            }
             _installing = true;
+            _status.Text = "Starting ...";
+            _progress.Value = 0;
             _desktopCheck.Enabled = _startMenuCheck.Enabled = false;
             _installBtn.Enabled = false;
             _browseBtn.Enabled = false;
@@ -2166,22 +2478,14 @@ namespace RemasterSetup
             {
                 _gameBox.Enabled = false;
                 _gameBrowseBtn.Enabled = false;
+                if (_checkBtn != null) _checkBtn.Enabled = false;
                 _status.Text = "Checking your Black & White files ...";
             }
 
             try
             {
                 await Task.Run(() => InstallerCore.Install(
-                    sourceDir, dest, gameDir, desktop, startMenu, true, null, null,
-                    (done, total, rel) =>
-                    {
-                        int pct = total > 0 ? (int)((done * 100L) / total) : 100;
-                        BeginInvoke((Action)(() =>
-                        {
-                            _progress.Value = Math.Min(100, Math.Max(0, pct));
-                            _status.Text = string.Format(CultureInfo.InvariantCulture, "Installing ({0}/{1}): {2}", done, total, rel);
-                        }));
-                    }));
+                    sourceDir, dest, gameDir, desktop, startMenu, true, null, null, ShowProgress));
                 _progress.Value = 100;
                 _installing = false;
                 _status.Text = "Installation complete!";
@@ -2191,14 +2495,14 @@ namespace RemasterSetup
             catch (GameFilesException ex)
             {
                 _status.Text = "Your Black & White folder cannot be used yet.";
-                MessageBox.Show(ex.Message, InstallerCore.ProductTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(ex.Message + InstallerCore.LeftoverNote(), InstallerCore.ProductTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 ReenableInputs();
             }
             catch (Exception ex)
             {
                 _status.Text = "Installation failed.";
-                MessageBox.Show("Installation failed:\n" + ex.Message +
-                    "\n\nKeep any BW-partial- folder closed. Wait for extraction to stop, then retry with a fresh destination.",
+                MessageBox.Show("Installation failed:\n" + ex.Message + InstallerCore.LeftoverNote() +
+                    "\n\nWhen the cause is fixed, run Setup again with a new or empty folder.",
                     InstallerCore.ProductTitle, MessageBoxButtons.OK, MessageBoxIcon.Error);
                 ReenableInputs();
             }
@@ -2215,6 +2519,7 @@ namespace RemasterSetup
             {
                 _gameBox.Enabled = true;
                 _gameBrowseBtn.Enabled = true;
+                if (_checkBtn != null) _checkBtn.Enabled = true;
             }
         }
     }
@@ -2227,6 +2532,16 @@ namespace RemasterSetup
             if (args.Length == 2 && string.Equals(args[0], "--self-test", StringComparison.OrdinalIgnoreCase))
             {
                 return InstallerCore.RunSelfTest(args[1]);
+            }
+            // Setup.exe --check-files <Black & White folder>: the window's "Check my files". 0 when all is right.
+            if (args.Length == 2 && args[0] == "--check-files")
+            {
+                string message;
+                bool good;
+                try { good = InstallerCore.CheckFiles(AppDomain.CurrentDomain.BaseDirectory, args[1], null, out message); }
+                catch (Exception e) { Console.Error.WriteLine(e.Message); return 2; }
+                Console.WriteLine(message);
+                return good ? 0 : 1;
             }
             // Unattended install for tests: Setup.exe --install <target> [--game <Black & White folder>]
             // No shortcuts and no uninstall registration; exit code 0 on success, the elapsed time on stdout.
@@ -2242,7 +2557,7 @@ namespace RemasterSetup
                 }
                 catch (Exception ex)
                 {
-                    Console.Error.WriteLine("INSTALL FAILED: " + ex.Message);
+                    Console.Error.WriteLine("INSTALL FAILED: " + ex.Message + InstallerCore.LeftoverNote());
                     return 1;
                 }
             }

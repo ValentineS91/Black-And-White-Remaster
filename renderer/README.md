@@ -2,7 +2,7 @@
 
 [remaster.patch](remaster.patch) contains the modified renderer and shaders together. It covers 175 source files, including the native draw integration, terrain materials, asset streaming, sky, weather, lighting, transparency, compositing and frame-generation controls.
 
-Use a clean checkout of NVIDIA's DXVK-Remix 1.5.2 code at commit `b81a7b566b1eeb9edb4dc2b3c9d3972e0f253ad4`. The patch is against that exact revision. It includes neither the full upstream tree nor upstream dependencies. The target is the remaster renderer revision `a5a850c84a6717d32490c0e48c5a5cb119bd450c`, with the generated headers listed below excluded.
+Use a clean checkout of NVIDIA's DXVK-Remix 1.5.2 code at commit `b81a7b566b1eeb9edb4dc2b3c9d3972e0f253ad4`. The patch is against that exact revision. It includes neither the full upstream tree nor upstream dependencies. The target is the remaster renderer revision `c58275f7954b4694c039d8f623214c090175c62a`, with the generated headers listed below excluded.
 
 ## Check the patch
 

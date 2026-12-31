@@ -27,6 +27,9 @@ namespace forest_trees {
 static bool enabled = false;          // [forest] trees
 static float distantRange = 0.f;    // [forest] distant_range: additional range for individual map trees (0 = native)
 static bool distantTrace = false;
+// [forest] distant_forests=1: a big forest keeps its own trees over distant_range too, after the game drops its object. 0 = native.
+static bool distantForests = false;
+static unsigned forestBudget = 320;  // [forest] distant_forest_trees: the most trees drawn that way in one frame (see DistantTrees.inc)
 static float spacing = 7.f;           // [forest] spacing: grid step, world units
 static float jitter = .8f;            // [forest] jitter: 0..1 of a step
 static float fit = 1.f;               // [forest] fit: tree height / shell height above ground
@@ -354,6 +357,13 @@ static void LoadDonors(const wchar_t* names) {
                 q.ib.assign(reinterpret_cast<const WORD*>(pack.data() + to), reinterpret_cast<const WORD*>(pack.data() + to) + size_t(q.tris) * 3);
                 for (int r = 0; r < 10; ++r) q.rs[r] = DefaultRs[r];
                 for (int r = 0; r < 11; ++r) q.ts[r] = DefaultTs[r];
+                if (distantForests) {
+                    // Far trees are drawn before the game has drawn one of their kind. Start with what it sets for
+                    // every tree, the alpha cut-off being the primitive's own byte +4 (0x82e251), or they change
+                    // colour all at once when the first one comes near.
+                    q.rs[0] = TRUE; q.rs[4] = U(prim + 4) & 0xffu; q.rs[5] = D3DCMP_GREATEREQUAL;
+                    q.ts[3] = D3DTOP_SELECTARG1; q.ts[8] = D3DTFP_NONE;
+                }
                 if (q.texId != 0xffffffffu && !texels.count(q.texId)) {
                     char key[16]; snprintf(key, sizeof(key), "%lx", static_cast<unsigned long>(q.texId));
                     for (size_t p = 8; p + 36 <= pack.size();) {
@@ -403,6 +413,8 @@ static void Configure(const wchar_t* configuration) {
     if (GetEnvironmentVariableW(L"BW_DISTANT_TREES", treesOverride, _countof(treesOverride)) == 1 &&
         treesOverride[0] == L'0') distantRange = 0.f;
     distantTrace = GetPrivateProfileIntW(L"forest", L"distant_trace", 0, configuration) != 0;
+    distantForests = GetPrivateProfileIntW(L"forest", L"distant_forests", 0, configuration) != 0;
+    forestBudget = (std::min)(GetPrivateProfileIntW(L"forest", L"distant_forest_trees", 320, configuration), 2000u);
     readFloat(L"spacing", spacing, 2.f, 50.f); readFloat(L"jitter", jitter, 0.f, 1.f); readFloat(L"fit", fit, .1f, 4.f);
     readFloat(L"min_scale", minScale, .05f, 4.f); readFloat(L"max_scale", maxScale, .05f, 6.f); readFloat(L"variation", variation, 0.f, .9f);
     readFloat(L"min_canopy", minCanopy, 0.f, 50.f); readFloat(L"mid_distance", midDistance, 0.f, 5000.f);
@@ -518,6 +530,8 @@ static void Observe(IDirect3DDevice7* device, DWORD address, const unsigned char
                 if (q.sig != sig || (q.seen && Frames % 600 != 0)) continue;   // refreshed every 600 frames
                 for (int k = 0; k < 10; ++k) device->GetRenderState(RS[k], &q.rs[k]);
                 for (int k = 0; k < 11; ++k) device->GetTextureStageState(0, TS[k], &q.ts[k]);
+                // A tint in the texture factor is that one tree's own (a hue, a scorched one): not for all of its kind.
+                if (distantForests && (q.ts[2] & D3DTA_SELECTMASK) == D3DTA_TFACTOR) { q.ts[2] = D3DTA_DIFFUSE; q.rs[8] = 0xffffffffu; }
                 if (!q.seen && LogFile) {
                     AcquireSRWLockExclusive(&LogLock);
                     fprintf(LogFile, "{\"event\":\"forest-donor-seen\",\"frame\":%ld,\"name\":\"%s\",\"level\":\"%s\",\"prim\":\"%08lx\",\"verts\":%lu}\n",
@@ -535,7 +549,7 @@ static float Hash(int i, int j, int k) {
     return float(h & 0xffffffu) / float(0x1000000);
 }
 struct Tree { float x, y, z, scale, c, s; unsigned donor; bool keep; float pick; float thinRank = 0.f; unsigned char thinVis = 2; unsigned char lodFar = 2; unsigned char burnt = 0; };
-struct Forest { LONG lastFrame = -1; bool built = false; std::vector<Tree> trees; float cx = 0, cy = 0, cz = 0, radius = 65.f; bool onFallback = true; LONG kindsAt = -1, kindsFrame = -100000; std::string kindLog; };
+struct Forest { LONG lastFrame = -1; bool built = false; std::vector<Tree> trees; float cx = 0, cy = 0, cz = 0, radius = 65.f; bool onFallback = true; LONG kindsAt = -1, kindsFrame = -100000; std::string kindLog; LONG shown = 0; };
 // [forest] kinds: each tree's model from the single trees seen near the forest (3D distance-weighted, altitude & local support gated).
 static void AssignKinds(Forest& f, bool useSeen = true) {
     std::vector<float> weight(donors.size(), 0.f);
@@ -865,7 +879,242 @@ static bool EmitTrees(IDirect3DDevice7* device, const CpuCamera& cpu,
     return true;
 }
 
+// The next pieces are shared by the draw inside the game's own range (Handle) and the one beyond it
+// (distant::ConsiderForest), so that a tree is the same on both sides of the handover.
+static bool AnyDonor() {
+    for (const Donor& d : donors) if (d.Ready()) return true;
+    return false;
+}
+static std::uint64_t KeyOf(DWORD object, const D3DMATRIX& world) {
+    return (std::uint64_t(object) << 32) ^ (std::uint64_t(std::uint32_t(std::lround(world._41 * 4.f))) * 2654435761ull) ^
+        std::uint64_t(std::uint32_t(std::lround(world._43 * 4.f)));
+}
+// [forest] kinds: re-pick the models when more single trees have been seen (every 30 frames while on fallback, 120 otherwise).
+static void RefreshKinds(Forest& f) {
+    const LONG cadence = f.onFallback ? 30 : 120;
+    if (kinds && f.kindsAt != kindVersion && Frames - f.kindsFrame >= cadence) { AssignKinds(f); f.kindsAt = kindVersion; f.kindsFrame = Frames; }
+}
+struct Thinning { float eye[3], start2, fadeStart2, hystPad; bool step, smooth; };
+static Thinning ThinningFor(const Forest& f, const CpuCamera& cpu) {
+    Thinning n;
+    // Camera position (row vectors: view = P x R + t, so P = -t x R^-1).
+    for (int j = 0; j < 3; ++j) n.eye[j] = -(cpu.t[0] * cpu.inv[j] + cpu.t[1] * cpu.inv[3 + j] + cpu.t[2] * cpu.inv[6 + j]);
+    const float dx = f.cx - n.eye[0], dz = f.cz - n.eye[2];
+    const bool thin = thinDistance > 0.f && dx * dx + dz * dz > thinDistance * thinDistance;
+    n.step = thin && !(thinSmooth && thinStart > 0.f);
+    n.smooth = thinStart > 0.f && !n.step;
+    n.start2 = thinStart * thinStart;
+    n.hystPad = thinHysteresis > 0.f ? .5f * thinHysteresis : 0.f;
+    const float fadeStart = (std::max)(0.f, thinStart - (thinFade + n.hystPad));
+    n.fadeStart2 = fadeStart * fadeStart;
+    return n;
+}
+// The tree's drawn scale after thinning, or 0 when it is left out.
+static float ThinnedScale(Tree& t, const Thinning& n) {
+    if (n.step && !t.keep) return 0.f;
+    float scale = t.scale * (n.step ? thinScale : 1.f);
+    if (!n.smooth) return scale;
+    const float tx = t.x - n.eye[0], tz = t.z - n.eye[2], d2 = tx * tx + tz * tz;
+    if (thinHysteresis > 0.f || thinFade > 0.f) {
+        if (d2 > n.fadeStart2) {
+            const float d = std::sqrt(d2);
+            const float keepP = d2 > n.start2 ? (std::max)(thinFloor, n.start2 / d2) : 1.f;
+            if (t.thinRank >= thinFloor) {
+                const float dCull = thinStart / std::sqrt((std::max)(t.thinRank, 1e-6f));
+                const float h = n.hystPad;
+                const float dEdge = dCull + h;
+                bool keep;
+                if (thinHysteresis > 0.f) {
+                    if (t.thinVis == 2) keep = d < dCull;
+                    else if (t.thinVis == 1) keep = d < dEdge;
+                    else keep = d < dCull - h;
+                    t.thinVis = keep ? 1 : 0;
+                } else {
+                    keep = d < dCull;
+                }
+                if (!keep) return 0.f;
+                if (thinFade > 0.f && d > dEdge - thinFade) {
+                    const float u = (std::max)(0.f, (std::min)(1.f, (dEdge - d) / thinFade));
+                    scale *= u * u * (3.f - 2.f * u);
+                }
+            } else {
+                t.thinVis = 1;
+            }
+            if (d2 > n.start2) scale *= std::pow(1.f / std::sqrt(keepP), thinGrow);
+        } else {
+            t.thinVis = 1;
+        }
+    } else if (d2 > n.start2) {
+        const float keepP = (std::max)(thinFloor, n.start2 / d2);
+        if (t.thinRank >= keepP) return 0.f;
+        scale *= std::pow(1.f / std::sqrt(keepP), thinGrow);
+    }
+    return scale;
+}
+static bool InView(const Tree& t, float scale, const CpuCamera& cpu, float& distance) {
+    const float centre[3] = {t.x, t.y + 6.f * scale, t.z};
+    float v[3];
+    for (int k = 0; k < 3; ++k) v[k] = centre[0] * cpu.r[k] + centre[1] * cpu.r[3 + k] + centre[2] * cpu.r[6 + k] + cpu.t[k];
+    const float r = 8.f * scale + viewMargin;
+    if (v[2] < -r) return false;
+    if (std::abs(v[0]) * cpu.cotX > v[2] + r * (cpu.cotX + 1.f)) return false;
+    if (std::abs(v[1]) * cpu.cotY > v[2] + r * (cpu.cotY + 1.f)) return false;
+    distance = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    return true;
+}
+// The model and level a tree is drawn with (null: no donor is ready).
+static const Level* LevelOf(Tree& t, float distance, bool& mid) {
+    const unsigned useIdx = (t.burnt && burntDonorIndex >= 0 && size_t(burntDonorIndex) < donors.size() && donors[burntDonorIndex].Ready())
+        ? unsigned(burntDonorIndex) : t.donor;
+    const Donor* use = useIdx < donors.size() && donors[useIdx].Ready() ? &donors[useIdx] : nullptr;
+    if (!use) for (const Donor& o : donors) if (o.Ready()) { use = &o; break; }
+    if (!use) return nullptr;
+    bool useFar;
+    if (midHysteresis > 0.f) {
+        const float mh = .5f * midHysteresis;
+        if (t.lodFar == 2) useFar = distance >= midDistance;
+        else if (t.lodFar == 0) useFar = distance >= midDistance + mh;
+        else useFar = distance >= midDistance - mh;
+        t.lodFar = useFar ? 1 : 0;
+    } else {
+        useFar = distance >= midDistance;
+    }
+    mid = (!useFar && use->midLevel.Ready()) || !use->farLevel.Ready();
+    return mid ? &use->midLevel : &use->farLevel;
+}
+
 #include "DistantTrees.inc"
+
+// [forest] distant_forests: the game holds a big forest as one object (class BigForest, a ground-fitted body)
+// on the list of every map block it covers, and drops it when the nearest of them is 700 away. Its
+// trees then come from the same cache, placement, thinning and models as inside that range.
+namespace distant {
+struct ForestBody { D3DMATRIX world; DWORD mesh, flags; };
+static bool ReadForestBody(DWORD address, ForestBody& out) {
+    DWORD b[32];
+    if (!Read(address, b, sizeof(b)) || b[0] != 0x009a2e34u || !b[31]) return false;
+    float m[12]; memcpy(m, b + 5, sizeof(m));
+    for (float v : m) if (!std::isfinite(v)) return false;
+    if (m[4] < .05f || m[4] > 4.f || std::abs(m[1]) > .02f || std::abs(m[7]) > .02f ||
+        m[9] < 0.f || m[11] < 0.f || m[9] > 5120.f || m[11] > 5120.f || std::abs(m[10]) > 1000.f) return false;
+    out.world = {};
+    for (int r = 0; r < 4; ++r) memcpy(&out.world._11 + 4 * r, m + 3 * r, 12);
+    out.world._44 = 1.f;
+    out.mesh = b[31]; out.flags = b[2];
+    return true;
+}
+// The widest shell of a forest's own model, found as in Handle. 0 = this model is no forest.
+static DWORD ShellOfMesh(DWORD mesh) {
+    DWORD header[5], parts[16];
+    if (!Read(mesh, header, sizeof(header)) || !header[3] || header[3] > 16 || !Read(header[4], parts, header[3] * 4)) return 0;
+    for (DWORD j = 0; j < header[3]; ++j) {
+        DWORD sub[3], first;
+        if (!Read(parts[j], sub, sizeof(sub)) || (sub[0] & 1u) || !sub[1] || !Read(sub[2], &first, 4) || !first) continue;
+        if (const DWORD shell = ShellOf(first, parts[j])) return shell;
+    }
+    return 0;
+}
+// [forest] kinds follows the single trees near a forest, so far as the game has drawn them. Read them
+// from the map instead when the forest is built: from afar none has been drawn yet, and the forest would
+// change its models on the way in. Same record as Observe's, so a tree drawn later adds nothing.
+static bool NoteNeighbours(const Forest& f) {
+    bool added = false;
+    const int i0 = (std::max)(0, int((f.cx - kindRadius) / 160.f)), i1 = (std::min)(31, int((f.cx + kindRadius) / 160.f));
+    const int j0 = (std::max)(0, int((f.cz - kindRadius) / 160.f)), j1 = (std::min)(31, int((f.cz + kindRadius) / 160.f));
+    static thread_local DWORD actors[2048];
+    for (int i = i0; i <= i1; ++i) for (int j = j0; j <= j1; ++j) {
+        DWORD table, cell[3];
+        if (!Read(0x00d189d8u + 4 * (32 * i + j), &table, 4) || !Read(table, cell, sizeof(cell)) ||
+            !cell[0] || cell[0] > 2048 || !Read(cell[2], actors, cell[0] * 4)) continue;
+        for (DWORD k = 0; k < cell[0]; ++k) {
+            DWORD a[18], body[32];
+            if (!Read(actors[k], a, sizeof(a)) || !PlantedTree(a) || (a[5] >> 20) != DWORD(i) || (a[6] >> 20) != DWORD(j) ||
+                !Read(a[16], body, sizeof(body)) || body[0] != 0x009a2974u || !body[31]) continue;
+            float at[3]; memcpy(at, body + 14, sizeof(at));
+            const float dx = at[0] - f.cx, dz = at[2] - f.cz;
+            if (!std::isfinite(at[1]) || !(dx * dx + dz * dz < kindRadius * kindRadius)) continue;
+            const int model = ModelOf(body[31]);
+            if (model < 0) continue;
+            auto& seen = donors[model].seenAt;
+            if (seen.size() >= 4096 || std::any_of(seen.begin(), seen.end(), [&](const SeenPos& p) {
+                    return std::abs(p.first - at[0]) < 1.5f && std::abs(p.second - at[2]) < 1.5f; })) continue;
+            seen.push_back({at[0], at[2], at[1]});
+            added = true;
+        }
+    }
+    if (added) InterlockedIncrement(&kindVersion);
+    return added;
+}
+static bool Prepare(Forest& f, DWORD shell, const D3DMATRIX& world) {
+    if (!Build(f, shell, world)) return false;
+    if (distantForests && kinds && NoteNeighbours(f)) { AssignKinds(f); f.kindsAt = kindVersion; f.kindsFrame = Frames; }
+    return true;
+}
+// The distance of the nearest block that lists this forest: of those in view, which is what the game goes by, and of all.
+static void ForestDistance(DWORD address, const DWORD a[18], float& visible, float& nearest) {
+    static thread_local DWORD actors[2048];
+    const int hx = int(a[5] >> 20), hz = int(a[6] >> 20);
+    nearest = visible;
+    for (int i = hx - 1; i <= hx + 1; ++i) for (int j = hz - 1; j <= hz + 1; ++j) {
+        DWORD table, cell[3];
+        if (i < 0 || j < 0 || i > 31 || j > 31 || !(landDistance[i][j] > 0.f || blockDistance[i][j] > 0.f) ||
+            !Read(0x00d189d8u + 4 * (32 * i + j), &table, 4) || !Read(table, cell, sizeof(cell)) || !cell[0] || cell[0] > 2048 ||
+            !Read(cell[2], actors, cell[0] * 4) || std::find(actors, actors + cell[0], address) == actors + cell[0]) continue;
+        if (blockDistance[i][j] > 0.f) visible = (std::min)(visible, blockDistance[i][j]);
+        if (landDistance[i][j] > 0.f) nearest = (std::min)(nearest, landDistance[i][j]);
+    }
+    nearest = (std::min)(nearest, visible);
+}
+static void ConsiderForest(const CpuCamera& cpu, DWORD address, const DWORD a[18], float distance, std::vector<Candidate>& list) {
+    for (const Stand& s : stands) if (s.actor == address) return;
+    if ((a[2] & 0x10000u) || !a[16]) return;
+    ForestBody body;
+    if (!ReadForestBody(a[16], body) || (body.flags & 0x10u) ||
+        std::abs(body.world._41 - float(a[5]) / 6553.6f) > .15f || std::abs(body.world._43 - float(a[6]) / 6553.6f) > .15f) return;
+    // Alight or scorched: as a single tree, it shrinks as it heats up and is not drawn healthy past its flames.
+    const float unburnt = Unburnt(address, a);
+    bool reserved = (a[9] & 0x100u) != 0;
+    // The game goes by the nearest block in view, and so does the handover. How far a forest has thinned out goes by
+    // the nearest of all: that one does not jump when a block leaves the view.
+    float visible = distance, nearest;
+    ForestDistance(address, a, visible, nearest);
+    stands.push_back({address, body.world._41, body.world._43, nearest, reserved, 0, 0, 0});
+    const int index = int(stands.size()) - 1;
+    if (!(unburnt > 0.f) || visible <= (reserved ? 700.f - Claim : 660.f) || (!reserved && nearest >= 700.f + distantRange)) return;
+    const std::uint64_t key = KeyOf(a[16], body.world);
+    auto it = cache.find(key);
+    if (it == cache.end() || !it->second.built) {
+        // Never drawn since the land was loaded: built here from the same model, one a frame. One that
+        // cannot be built fails early and does not count, or it would hold up all those behind it.
+        if (reserved || forestBuilds || !AnyDonor()) return;
+        const DWORD shell = ShellOfMesh(body.mesh);
+        if (!shell) { ++forestUnknown; return; }
+        if (it == cache.end()) it = cache.emplace(key, Forest()).first;
+        if (!Prepare(it->second, shell, body.world)) { ++forestUnknown; return; }
+        ++forestBuilds;
+    }
+    Forest& f = it->second;
+    if (f.lastFrame == Frames) { reserved = true; stands[index].native = f.shown; }
+    else if (!reserved) RefreshKinds(f);
+    const Thinning thinning = ThinningFor(f, cpu);
+    // The order in which thinning takes trees goes on past 700: those left there have ranks below share.
+    const float share = thinning.smooth ? (std::max)(thinFloor, (std::min)(1.f, thinning.start2 / (700.f * 700.f))) : 1.f;
+    for (Tree& t : f.trees) {
+        const float scale = ThinnedScale(t, thinning);
+        if (scale <= 0.f) continue;
+        const float rank = std::clamp(1.f - t.thinRank / share, 0.f, 1.f), reach = Reach(t.scale, rank, distantRange);
+        const float age = Age(reserved ? visible : nearest, reach, rank, reserved);
+        float away;
+        if (!(age < 1.f) || !InView(t, scale, cpu, away)) continue;
+        bool mid;
+        const Level* level = LevelOf(t, away, mid);
+        if (!level) break;
+        ++stands[index].kept;
+        list.push_back({{level, t.x, t.y, t.z, scale * unburnt, t.c, t.s}, age, reach,
+            DWORD(t.x * 6553.6f), DWORD(t.z * 6553.6f), reserved, index});
+    }
+}
+} // namespace distant
 
 // Called by the whole-object route before it submits a rigid primitive. True when
 // the draw is a forest shell, now hidden (the trees are drawn once a frame).
@@ -873,103 +1122,37 @@ static bool Handle(IDirect3DDevice7* device, DWORD address, DWORD submesh, const
     if (!enabled || hideOnly) return false;
     const DWORD shell = ShellOf(address, submesh);
     if (!shell) return false;
-    bool any = false;
-    for (const Donor& d : donors) any = any || d.Ready();
-    if (!any) { InterlockedIncrement(&waiting); return false; }
+    if (!AnyDonor()) { InterlockedIncrement(&waiting); return false; }
     DWORD object = 0;
     SafeCopy(&object, reinterpret_cast<const void*>(0x00ea1ae8), 4);
-    const std::uint64_t key = (std::uint64_t(object) << 32) ^ (std::uint64_t(std::uint32_t(std::lround(world._41 * 4.f))) * 2654435761ull) ^
-        std::uint64_t(std::uint32_t(std::lround(world._43 * 4.f)));
-    Forest& f = cache[key];
-    if (!f.built && !Build(f, shell, world)) { InterlockedIncrement(&waiting); return false; }
+    // The matrix passed in went through the camera and back. Beyond the game's range only the object's own is
+    // at hand: use it here too, or the last bits could make another key and other trees of the same forest.
+    distant::ForestBody body;
+    const bool own = distantForests && distant::ReadForestBody(object, body) &&
+        std::abs(body.world._41 - world._41) < .5f && std::abs(body.world._43 - world._43) < .5f;
+    const D3DMATRIX& placed = own ? body.world : world;
+    Forest& f = cache[KeyOf(object, placed)];
+    if (!f.built && !distant::Prepare(f, shell, placed)) { InterlockedIncrement(&waiting); return false; }
     result = S_OK;
     InterlockedIncrement(&shellsHidden);
     if (f.lastFrame == Frames) return true;
     f.lastFrame = Frames;
-    // [forest] kinds: re-pick the models when more single trees have been seen (every 30 frames while on fallback, 120 otherwise).
-    const LONG cadence = f.onFallback ? 30 : 120;
-    if (kinds && f.kindsAt != kindVersion && Frames - f.kindsFrame >= cadence) { AssignKinds(f); f.kindsAt = kindVersion; f.kindsFrame = Frames; }
+    f.shown = 0;
+    RefreshKinds(f);
     if (f.trees.empty()) return true;
-    // Camera position (row vectors: view = P x R + t, so P = -t x R^-1).
-    float eye[3];
-    for (int j = 0; j < 3; ++j) eye[j] = -(cpu.t[0] * cpu.inv[j] + cpu.t[1] * cpu.inv[3 + j] + cpu.t[2] * cpu.inv[6 + j]);
-    const float dx = f.cx - eye[0], dz = f.cz - eye[2];
-    const bool thin = thinDistance > 0.f && dx * dx + dz * dz > thinDistance * thinDistance;
-    const bool stepThin = thin && !(thinSmooth && thinStart > 0.f);
-    const bool smoothThin = thinStart > 0.f && !stepThin;
-    const float start2 = thinStart * thinStart;
-    const float hystPad = thinHysteresis > 0.f ? .5f * thinHysteresis : 0.f;
-    const float fadeStart = (std::max)(0.f, thinStart - (thinFade + hystPad));
-    const float fadeStart2 = fadeStart * fadeStart;
+    const Thinning thinning = ThinningFor(f, cpu);
     static thread_local std::vector<DrawItem> midList, farList;
     midList.clear(); farList.clear();
     LONG thinned = 0;
     for (Tree& t : f.trees) {
-        if (stepThin && !t.keep) { ++thinned; continue; }
-        float scale = t.scale * (stepThin ? thinScale : 1.f);
-        if (smoothThin) {
-            const float tx = t.x - eye[0], tz = t.z - eye[2], d2 = tx * tx + tz * tz;
-            if (thinHysteresis > 0.f || thinFade > 0.f) {
-                if (d2 > fadeStart2) {
-                    const float d = std::sqrt(d2);
-                    const float keepP = d2 > start2 ? (std::max)(thinFloor, start2 / d2) : 1.f;
-                    if (t.thinRank >= thinFloor) {
-                        const float dCull = thinStart / std::sqrt((std::max)(t.thinRank, 1e-6f));
-                        const float h = thinHysteresis > 0.f ? .5f * thinHysteresis : 0.f;
-                        const float dEdge = dCull + h;
-                        bool keep;
-                        if (thinHysteresis > 0.f) {
-                            if (t.thinVis == 2) keep = d < dCull;
-                            else if (t.thinVis == 1) keep = d < dEdge;
-                            else keep = d < dCull - h;
-                            t.thinVis = keep ? 1 : 0;
-                        } else {
-                            keep = d < dCull;
-                        }
-                        if (!keep) { ++thinned; continue; }
-                        if (thinFade > 0.f && d > dEdge - thinFade) {
-                            const float u = (std::max)(0.f, (std::min)(1.f, (dEdge - d) / thinFade));
-                            scale *= u * u * (3.f - 2.f * u);
-                        }
-                    } else {
-                        t.thinVis = 1;
-                    }
-                    if (d2 > start2) scale *= std::pow(1.f / std::sqrt(keepP), thinGrow);
-                } else {
-                    t.thinVis = 1;
-                }
-            } else if (d2 > start2) {
-                const float keepP = (std::max)(thinFloor, start2 / d2);
-                if (t.thinRank >= keepP) { ++thinned; continue; }
-                scale *= std::pow(1.f / std::sqrt(keepP), thinGrow);
-            }
-        }
-        const float centre[3] = {t.x, t.y + 6.f * scale, t.z};
-        float v[3];
-        for (int k = 0; k < 3; ++k) v[k] = centre[0] * cpu.r[k] + centre[1] * cpu.r[3 + k] + centre[2] * cpu.r[6 + k] + cpu.t[k];
-        const float r = 8.f * scale + viewMargin;
-        if (v[2] < -r) continue;
-        if (std::abs(v[0]) * cpu.cotX > v[2] + r * (cpu.cotX + 1.f)) continue;
-        if (std::abs(v[1]) * cpu.cotY > v[2] + r * (cpu.cotY + 1.f)) continue;
-        const float dist = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-        const unsigned useIdx = (t.burnt && burntDonorIndex >= 0 && size_t(burntDonorIndex) < donors.size() && donors[burntDonorIndex].Ready())
-            ? unsigned(burntDonorIndex) : t.donor;
-        const Donor* use = useIdx < donors.size() && donors[useIdx].Ready() ? &donors[useIdx] : nullptr;
-        if (!use) for (const Donor& o : donors) if (o.Ready()) { use = &o; break; }
-        if (!use) break;
-        bool useFar;
-        if (midHysteresis > 0.f) {
-            const float mh = .5f * midHysteresis;
-            if (t.lodFar == 2) useFar = dist >= midDistance;
-            else if (t.lodFar == 0) useFar = dist >= midDistance + mh;
-            else useFar = dist >= midDistance - mh;
-            t.lodFar = useFar ? 1 : 0;
-        } else {
-            useFar = dist >= midDistance;
-        }
-        const Level& level = (!useFar && use->midLevel.Ready()) || !use->farLevel.Ready() ? use->midLevel : use->farLevel;
-        DrawItem item = {&level, t.x, t.y, t.z, scale, t.c, t.s};
-        if (&level == &use->midLevel) midList.push_back(item); else farList.push_back(item);
+        const float scale = ThinnedScale(t, thinning);
+        if (scale <= 0.f) { ++thinned; continue; }
+        float dist;
+        if (!InView(t, scale, cpu, dist)) continue;
+        bool mid;
+        const Level* level = LevelOf(t, dist, mid);
+        if (!level) break;
+        (mid ? midList : farList).push_back({level, t.x, t.y, t.z, scale, t.c, t.s});
     }
     if (midList.empty() && farList.empty()) {
         InterlockedExchangeAdd(&treesThinned, thinned);
@@ -978,6 +1161,7 @@ static bool Handle(IDirect3DDevice7* device, DWORD address, DWORD submesh, const
     }
     if (!EmitTrees(device, cpu, midList, farList)) return true;
     const LONG midCount = LONG(midList.size()), farCount = LONG(farList.size()), drawn = midCount + farCount;
+    f.shown = drawn;
     InterlockedExchangeAdd(&treesDrawn, drawn);
     InterlockedExchangeAdd(&treesMidDrawn, midCount);
     InterlockedExchangeAdd(&treesFarDrawn, farCount);
