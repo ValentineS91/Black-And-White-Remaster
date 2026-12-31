@@ -22,6 +22,7 @@
 !renderer/LICENSE
 !renderer/LICENSE-MIT
 !renderer/ThirdPartyLicenses.txt
+!licenses/**/*.txt
 !renderer/remaster.patch
 
 # Local directories, regardless of file type.
