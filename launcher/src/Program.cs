@@ -26,6 +26,8 @@ namespace ReturnToEden
             EnableDpiAwareness();
             Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
             try {
+                string notInstalled = LauncherPaths.NotInstalled(AppDomain.CurrentDomain.BaseDirectory);
+                if (notInstalled != null) throw new InvalidDataException(notInstalled);
                 LauncherPaths paths = new LauncherPaths(AppDomain.CurrentDomain.BaseDirectory,
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));

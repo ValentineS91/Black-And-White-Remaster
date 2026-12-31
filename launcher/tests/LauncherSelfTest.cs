@@ -631,6 +631,13 @@ namespace ReturnToEden
                 File.WriteAllText(paths.Wrapper, "[Compatibility]\r\nDd7to9 = 1\r\n[d3d9]\r\nShowFPSCounter = 1\r\nCustomSetting = keep\r\n[Next]\r\nValue = retain\r\n");
                 paths.ValidatePackage();
                 Check(paths.Exe == Path.GetFullPath(Path.Combine(root, "package/game/runblack.exe")), "fixed package executable path");
+                string download = Path.Combine(root, "download"), files = Path.Combine(download, "Files");
+                Directory.CreateDirectory(Path.Combine(files, "game"));
+                Check(LauncherPaths.NotInstalled(files) == null, "a folder without a game is not taken for the download");
+                File.WriteAllText(Path.Combine(download, "payload.manifest"), "BWGIFT2");
+                Check(LauncherPaths.NotInstalled(files + "\\").Contains("start \"Setup"), "started from the download: points to Setup");
+                File.WriteAllText(Path.Combine(files, "game", "runblack.exe"), "fixture");
+                Check(LauncherPaths.NotInstalled(files) == null && LauncherPaths.NotInstalled(paths.Package) == null, "an installed game starts normally");
                 Reject(() => LauncherPaths.Child(paths.Game, "../outside"), "package traversal rejected");
                 Reject(() => LauncherPaths.Child(paths.Game, "C:\\outside"), "absolute child path rejected");
                 uint[] cloudTags = Enumerable.Range(0, 16).Select(i => 0x9000001au | ((uint)i << 12)).ToArray();

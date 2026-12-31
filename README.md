@@ -40,7 +40,7 @@ The launcher build writes a test executable, a generated day/night icon and disp
 | [Renderer](renderer/) | C++ and shader changes to NVIDIA's DXVK-Remix 1.5.2 base | Upstream source, submodules, toolchain, SDK dependencies and six generated headers |
 | [Authoring](authoring/) | Mesh generation, crop density, animal coats, irises, temple colours, normal maps and texture encoding | Your own surfaces, geometry and art direction |
 | [Configuration](configuration/) | Bridge settings, renderer defaults, wrapper configuration and five graphics presets | A compatible installed runtime and refreshed integrity records |
-| [Installer](installer/) | Player-owned Setup and removal logic, a check of the player's game files before installing, independent ZIP volumes and ownership checks | Approved mod files, retail classifications, manifest digests and notices |
+| [Installer](installer/) | Player-owned Setup and removal logic, a check of the player's game files before installing, one download with every file verified, and ownership checks | Approved mod files, retail classifications, manifest digests and notices |
 
 The launcher uses a separate settings directory for the remaster. Campaign saves and player selection still belong to the Windows account. A second in-game profile shares those locations.
 
@@ -48,7 +48,7 @@ The optional local-weather service is off by default and is the only part of the
 
 ## Which version is this?
 
-The source follows version 1.0 (30 December 2026): the neutral wrapper, High graphics preset, High terrain detail with the 4 GB game, and distant trees and forests. It also has the credit for the weather data, added after that build. The five preset layers are Lite RT, Performance, Balanced, High and Ultra. The launcher combines those layers with user choices, so one file alone does not describe every live setting. Machine-specific save paths are blank. Configuration comments were trimmed, which changes file hashes. Keep these files separate from installed and certified packages.
+The source follows version 1.0, as built on 31 December 2026 into a single download: the neutral wrapper, High graphics preset, High terrain detail with the 4 GB game, and distant trees and forests. The five preset layers are Lite RT, Performance, Balanced, High and Ultra. The launcher combines those layers with user choices, so one file alone does not describe every live setting. Machine-specific save paths are blank. Configuration comments were trimmed, which changes file hashes. Keep these files separate from installed and certified packages.
 
 This is a curated source snapshot. Generated terrain data, hand-authored assets, original media, packaging inventories, local build history, screenshots and personal editions are excluded. The public source uses digest comparisons for fixed executable signatures. See [the bridge notes](render-bridge/README.md) for details. The renderer patch follows the upstream revision linked in [its build notes](renderer/README.md). Selected art routines have small portable interfaces in place of workstation-specific scripts.
 

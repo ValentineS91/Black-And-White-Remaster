@@ -19,12 +19,12 @@ def compile_test(folder):
     uninstall = folder / "Uninstall Black & White Enhanced.exe"
     subprocess.run([*common, "/out:" + str(uninstall), ownership, SOURCE / "Uninstaller.cs"], cwd=folder, check=True)
     # Keep invalid production manifest digests so a fixture executable cannot install real packages.
-    parts = (SOURCE / "NexusParts.cs").read_text(encoding="utf-8")
+    pins = (SOURCE / "PinnedLists.cs").read_text(encoding="utf-8")
     template = (SOURCE / "Setup.cs").read_text(encoding="utf-8")
-    if template.count("/* NEXUS_PARTS */") != 1:
+    if template.count("/* PINNED_LISTS */") != 1:
         raise ValueError("Unexpected installer template")
     setup = folder / "Setup.cs"
-    setup.write_text(template.replace("/* NEXUS_PARTS */", parts), encoding="utf-8")
+    setup.write_text(template.replace("/* PINNED_LISTS */", pins), encoding="utf-8")
     exe = folder / "Setup.exe"
     subprocess.run([*common, "/reference:System.Drawing.dll", "/reference:System.IO.Compression.dll",
                     "/reference:System.IO.Compression.FileSystem.dll", "/out:" + str(exe), ownership, setup],

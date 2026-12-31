@@ -56,6 +56,13 @@ namespace ReturnToEden
             Staging = Child(User, "Staging");
             Saves = Child(Child(Path.GetFullPath(documents), "My Games"), RemixTrial ? "B&W Remix Lab" : "Black & White");
         }
+        // The extracted public download has this launcher in its Files folder, beside Setup's list and without the game.
+        internal static string NotInstalled(string package)
+        {
+            string above = Path.GetDirectoryName(Path.GetFullPath(package).TrimEnd('\\'));
+            return above == null || File.Exists(Path.Combine(package, "game", "runblack.exe")) || !File.Exists(Path.Combine(above, "payload.manifest"))
+                ? null : "This folder holds the files that Setup installs, not the finished game.\n\nGo to the folder above and start \"Setup Black & White RTX Enhanced\". Then play from the folder you installed to.";
+        }
         internal static string Child(string root, string relative)
         {
             if (String.IsNullOrWhiteSpace(relative) || Path.IsPathRooted(relative))

@@ -16,7 +16,7 @@ using Microsoft.Win32;
 
 namespace RemasterSetup
 {
-/* NEXUS_PARTS */
+/* PINNED_LISTS */
     internal sealed class ManifestEntry
     {
         internal string RelativePath;
@@ -93,7 +93,7 @@ namespace RemasterSetup
                         m.ZipBytes = long.Parse(parts[1], CultureInfo.InvariantCulture);
                         m.ZipSha256 = parts[2].ToLowerInvariant();
                     }
-                    else if (parts[0] == "ARCHIVE" && parts.Length == 2 && (parts[1] == "zip" || parts[1] == "7z"))
+                    else if (parts[0] == "ARCHIVE" && parts.Length == 2 && (parts[1] == "zip" || parts[1] == "7z" || parts[1] == "folder"))
                     {
                         m.Archive = parts[1];
                     }
@@ -134,7 +134,7 @@ namespace RemasterSetup
                 }
             }
             if (string.IsNullOrWhiteSpace(m.PackageName) || string.IsNullOrWhiteSpace(m.LauncherRelPath) ||
-                m.ZipBytes <= 0 || !IsDigest(m.ZipSha256) || m.Files.Count == 0 || !m.Files.ContainsKey(m.LauncherRelPath))
+                (m.Archive != "folder" && (m.ZipBytes <= 0 || !IsDigest(m.ZipSha256))) || m.Files.Count == 0 || !m.Files.ContainsKey(m.LauncherRelPath))
             {
                 throw new InvalidDataException("Incomplete BWGIFT2 manifest.");
             }
@@ -682,6 +682,114 @@ namespace RemasterSetup
         }
     }
 
+    // The download for owners of the game: one ZIP the player extracts, so the remaster's files lie in a folder beside
+    // Setup. payload.manifest certifies each one. They are only read; files it does not name are ignored.
+    internal static class LooseFiles
+    {
+        internal const string Folder = "Files";
+        internal const string Extract = "Extract the whole ZIP (right-click it and choose Extract All), then start Setup from the extracted folder.";
+
+        // Few enough readers for a hard disk, where the download and the new game may share one drive.
+        private static readonly ParallelOptions Readers = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Math.Min(4, Environment.ProcessorCount / 2)) };
+
+        private static string PathOf(string sourceDir, string rel)
+        {
+            return Path.Combine(sourceDir, Folder + "\\" + rel.Replace('/', '\\'));
+        }
+
+        // Every certified file that is absent or has another size and, when all bytes are read, other contents.
+        internal static List<string> Problems(string sourceDir, PayloadManifest manifest, bool readAll, Action<int, int, string> onProgress)
+        {
+            var bad = new List<string>();
+            int done = 0, total = manifest.Files.Count;
+            object gate = new object();
+            Parallel.ForEach(manifest.Files.Values.ToArray(), Readers, file =>
+            {
+                bool good = false;
+                try
+                {
+                    FileInfo info = new FileInfo(PathOf(sourceDir, file.RelativePath));
+                    good = info.Exists && info.Length == file.Bytes && (!readAll || InstallerCore.ComputeSha256(info.FullName) == file.Sha256);
+                }
+                catch (IOException) { } // Includes a path that is too long.
+                catch (UnauthorizedAccessException) { }
+                lock (gate)
+                {
+                    if (!good) bad.Add(file.RelativePath);
+                    done++;
+                    if (onProgress != null && (done % 100 == 0 || done == total))
+                        onProgress(done, total, "Checking the download, " + (int)(done * 100L / total) + "%");
+                }
+            });
+            bad.Sort(StringComparer.OrdinalIgnoreCase);
+            return bad;
+        }
+
+        internal static string Explain(string sourceDir, PayloadManifest manifest, List<string> bad)
+        {
+            if (bad.Count == 0) return null;
+            bool tooLong = bad.Any(rel => PathOf(sourceDir, rel).Length >= 260);
+            return bad.Count.ToString("N0", CultureInfo.CurrentCulture) + " of " + manifest.Files.Count.ToString("N0", CultureInfo.CurrentCulture) +
+                " files of the download are missing or damaged in the " + Folder + " folder beside Setup, for example " + bad[0] + ".\n" +
+                (tooLong ? "Windows cannot use such long folder names. Extract the ZIP to a short folder, such as C:\\Remaster, and start Setup there."
+                         : Extract + " If that does not help, download it again.");
+        }
+
+        internal static int Copy(string sourceDir, string fullTarget, PayloadManifest manifest, HashSet<string> extracted,
+                                 Action<int, int, string> onProgress)
+        {
+            int done = 0, total = manifest.Files.Count;
+            Exception failure = null;
+            object gate = new object();
+            Parallel.ForEach(manifest.Files.Values.OrderBy(f => f.RelativePath, StringComparer.OrdinalIgnoreCase), Readers,
+                () => new byte[1024 * 1024], (file, state, buffer) =>
+            {
+                try
+                {
+                    string dest = Path.GetFullPath(Path.Combine(fullTarget, file.RelativePath.Replace('/', '\\')));
+                    if (!dest.StartsWith(fullTarget + "\\", StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Copy path escaped target directory: " + file.RelativePath);
+                    Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                    long written = 0;
+                    string actual;
+                    using (FileStream src = new FileStream(PathOf(sourceDir, file.RelativePath), FileMode.Open, FileAccess.Read, FileShare.Read))
+                    using (FileStream dst = File.Create(dest))
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        int read;
+                        while ((read = src.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            dst.Write(buffer, 0, read);
+                            sha.TransformBlock(buffer, 0, read, null, 0);
+                            written += read;
+                        }
+                        sha.TransformFinalBlock(new byte[0], 0, 0);
+                        actual = BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
+                    }
+                    if (written != file.Bytes || actual != file.Sha256)
+                    {
+                        File.Delete(dest);
+                        throw new InvalidDataException("A file of the download is damaged: " + file.RelativePath + ".\n" + Extract);
+                    }
+                    lock (gate)
+                    {
+                        if (!extracted.Add(file.RelativePath)) throw new InvalidDataException("Duplicate file: " + file.RelativePath);
+                        done++;
+                        if (onProgress != null && (done % 25 == 0 || done == total)) onProgress(done, total, file.RelativePath);
+                    }
+                }
+                catch (Exception e)
+                {
+                    lock (gate) { if (failure == null) failure = e; }
+                    state.Stop();
+                }
+                return buffer;
+            }, buffer => { });
+            if (failure != null) throw new InvalidDataException(failure.Message, failure);
+            return done;
+        }
+    }
+
     internal static class InstallerCore
     {
         internal const string ProductTitle = "Black & White RTX Remaster";
@@ -902,7 +1010,7 @@ namespace RemasterSetup
         internal const string ReportName = "file-check.txt";
 
         // Beside Setup, or in the temporary folder if that cannot be written. Null when neither works.
-        private static string SaveReport(string sourceDir, string gameDir, string product, string downloads, List<string> problems, List<string> files)
+        private static string SaveReport(string sourceDir, string gameDir, string product, string download, List<string> problems, IEnumerable<string> files)
         {
             string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             string shown = home.Length > 3 && gameDir.StartsWith(home + "\\", StringComparison.OrdinalIgnoreCase)
@@ -913,7 +1021,7 @@ namespace RemasterSetup
                 "Game folder: " + shown,
                 "Needed: " + product
             };
-            if (downloads != null) lines.Add("Downloads: " + downloads);
+            if (download != null) lines.Add("Download: " + download.Replace("\n", " "));
             lines.Add("Game files: " + (problems.Count == 0 ? "all right" : problems.Count + " to put right"));
             lines.Add("");
             lines.AddRange(files.Where(f => !f.StartsWith("ok\t", StringComparison.Ordinal)));
@@ -932,10 +1040,11 @@ namespace RemasterSetup
             return null;
         }
 
-        // Checks what an installation would read: the downloads and the player's own game. Installs nothing and
+        // Checks what an installation would read: the download and the player's own game. Installs nothing and
         // writes only the report. True when Setup can go ahead.
         internal static bool CheckFiles(string sourceDir, string gameDir, Action<int, int, string> onProgress, out string message)
         {
+            PinnedLists.Check(sourceDir);
             GameRequirements req = GameRequirements.Load(Path.Combine(sourceDir, GameRequirements.FileName));
             gameDir = GameRequirements.NormalizeGameDir(gameDir);
             if (gameDir == null || !File.Exists(Path.Combine(gameDir, "runblack.exe")))
@@ -943,19 +1052,20 @@ namespace RemasterSetup
                 message = "Choose the Black & White folder that contains runblack.exe first.";
                 return false;
             }
-            string downloads = null;
-            try { NexusParts.Find(sourceDir, Path.Combine(sourceDir, "payload.manifest"), null, onProgress); }
-            catch (InvalidDataException e) { downloads = e.Message; }
+            PayloadManifest manifest = PayloadManifest.Load(Path.Combine(sourceDir, "payload.manifest"));
+            List<string> bad = manifest.Archive == "folder" ? LooseFiles.Problems(sourceDir, manifest, true, onProgress) : new List<string>();
+            string download = LooseFiles.Explain(sourceDir, manifest, bad);
             var files = new List<string>();
             List<string> problems = req.Examine(gameDir, onProgress, files);
-            string saved = SaveReport(sourceDir, gameDir, req.Product, downloads ?? "complete and undamaged", problems, files);
+            string saved = SaveReport(sourceDir, gameDir, req.Product, download ?? "complete and undamaged", problems,
+                bad.Select(rel => "missing or damaged in the download\t" + rel).Concat(files));
             string where = saved == null ? "" : "\n\nThe full list is in:\n" + saved;
-            message = (downloads == null ? "The downloads are complete and undamaged." : "The downloads are not ready:\n" + downloads) + "\n\n" +
+            message = (download == null ? "The download is complete and undamaged." : "The download is not ready:\n" + download) + "\n\n" +
                 (problems.Count == 0
                     ? "Your Black & White files are the right ones (" + files.Count.ToString("N0", CultureInfo.CurrentCulture) + " checked)." +
-                      (downloads == null ? " You can install." : "") + "\n\nNothing was installed or changed."
+                      (download == null ? " You can install." : "") + "\n\nNothing was installed or changed."
                     : req.Explain(gameDir, problems)) + where;
-            return downloads == null && problems.Count == 0;
+            return download == null && problems.Count == 0;
         }
 
         internal static bool NeedsGameFolder(string sourceDir)
@@ -988,6 +1098,7 @@ namespace RemasterSetup
             Action<int, int, string> onProgress,
             Action<string> beforePublish = null, long extraBytes = 0)
         {
+            PinnedLists.Check(sourceDir);
             unfinishedStage = unfinishedTarget = null;
             string manifestPath = Path.Combine(sourceDir, "payload.manifest");
             string uninstallerSrc = Path.Combine(sourceDir, UninstallerName);
@@ -996,14 +1107,20 @@ namespace RemasterSetup
             PayloadManifest manifest = PayloadManifest.Load(manifestPath);
             string archiveName = manifest.Archive == "7z" ? "payload.7z" : "payload.zip";
             string zipPath = Path.Combine(sourceDir, archiveName);
-            string[] volumes = NexusParts.Find(sourceDir, manifestPath, zipPath, onProgress);
-            zipPath = volumes[0];
-            if (!File.Exists(zipPath)) throw new FileNotFoundException("Missing " + archiveName + " next to Setup.", zipPath);
-
-            FileInfo zipInfo = new FileInfo(zipPath);
-            if (zipInfo.Length != manifest.ZipBytes)
+            if (manifest.Archive == "folder")
             {
-                throw new InvalidDataException(archiveName + " size mismatch (expected " + manifest.ZipBytes + ", got " + zipInfo.Length + ").");
+                // Sizes only, which takes a moment. Copy compares every byte.
+                string problem = LooseFiles.Explain(sourceDir, manifest, LooseFiles.Problems(sourceDir, manifest, false, onProgress));
+                if (problem != null) throw new InvalidDataException(problem);
+            }
+            else
+            {
+                if (!File.Exists(zipPath)) throw new FileNotFoundException("Missing " + archiveName + " next to Setup.", zipPath);
+                FileInfo zipInfo = new FileInfo(zipPath);
+                if (zipInfo.Length != manifest.ZipBytes)
+                {
+                    throw new InvalidDataException(archiveName + " size mismatch (expected " + manifest.ZipBytes + ", got " + zipInfo.Length + ").");
+                }
             }
             foreach (ManifestEntry tool in manifest.Tools)
             {
@@ -1082,9 +1199,12 @@ namespace RemasterSetup
             {
                 done += SevenZip.Extract(sourceDir, zipPath, fullTarget, manifest, extracted, onProgress, total);
             }
+            else if (manifest.Archive == "folder")
+            {
+                done += LooseFiles.Copy(sourceDir, fullTarget, manifest, extracted, onProgress);
+            }
             else
-            foreach (string volume in volumes)
-            using (FileStream zipStream = File.OpenRead(volume))
+            using (FileStream zipStream = File.OpenRead(zipPath))
             using (ZipArchive archive = new ZipArchive(zipStream, ZipArchiveMode.Read, false))
             {
                 foreach (ZipArchiveEntry entry in archive.Entries)
@@ -1525,6 +1645,59 @@ namespace RemasterSetup
             if (!rejected) throw new Exception(what + " was not rejected.");
         }
 
+        // The extracted download: installs from the Files folder, ignores extra files, and refuses missing, short or changed ones.
+        private static void RunLooseFilesSelfTest(string root, List<string> log)
+        {
+            var files = new Dictionary<string, byte[]>
+            {
+                { "Play Black & White.exe", Encoding.UTF8.GetBytes("SYNTHETIC_LAUNCHER_STUB") },
+                { "game/rtx-remix/mods/a/tex.dds", new byte[3000000] },
+                { "game/empty.txt", new byte[0] },
+            };
+            for (int i = 0; i < 300; i++) files.Add("game/maps/" + i + ".dds", Encoding.UTF8.GetBytes("tile " + i));
+            string pkg = Path.Combine(root, "pkg-folder"), listed = Path.Combine(pkg, "payload.manifest");
+            WriteDedupePackage(pkg, new Dictionary<string, byte[]>(), files, false);
+            File.Delete(Path.Combine(pkg, "payload.zip"));
+            File.WriteAllLines(listed, File.ReadAllLines(listed).Select(l => l.StartsWith("ZIP\t") ? "ARCHIVE\tfolder" : l), new UTF8Encoding(false));
+            foreach (var kv in files)
+            {
+                string path = Path.Combine(pkg, LooseFiles.Folder, kv.Key.Replace('/', '\\'));
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                File.WriteAllBytes(path, kv.Value);
+            }
+            File.WriteAllText(Path.Combine(pkg, LooseFiles.Folder, "desktop.ini"), "not ours");
+            string before = Snapshot(pkg), target = Path.Combine(root, "install-folder");
+            Install(pkg, target, false, false, false, null, null, null);
+            foreach (var kv in files)
+                if (!File.ReadAllBytes(Path.Combine(target, kv.Key.Replace('/', '\\'))).SequenceEqual(kv.Value))
+                    throw new Exception("Wrong contents after a folder install: " + kv.Key);
+            if (File.Exists(Path.Combine(target, "desktop.ini")) || Snapshot(pkg) != before ||
+                File.ReadAllLines(Path.Combine(target, "install-manifest.txt")).Count(l => l.StartsWith("FILE\t")) != files.Count + 1)
+                throw new Exception("Folder install copied an unlisted file, changed the download or lost its inventory.");
+            log.Add("PASS folder: every listed file copied and verified, unlisted file ignored, download unchanged");
+
+            PayloadManifest manifest = PayloadManifest.Load(listed);
+            string victim = Path.Combine(pkg, LooseFiles.Folder, "game", "maps", "7.dds");
+            File.WriteAllText(victim, "tile X"); // The same length.
+            string refused = Path.Combine(root, "install-folder-refused");
+            ExpectRejected(pkg, refused, "Folder with a changed file");
+            if (LooseFiles.Problems(pkg, manifest, false, null).Count != 0 ||
+                !LooseFiles.Problems(pkg, manifest, true, null).SequenceEqual(new[] { "game/maps/7.dds" }))
+                throw new Exception("The full check missed a changed file.");
+            File.WriteAllText(victim, "tile 7 and more");
+            int stages = Directory.GetDirectories(root, "BW-partial-*").Length;
+            ExpectRejected(pkg, refused, "Folder with a longer file");
+            File.Delete(victim);
+            ExpectRejected(pkg, refused, "Folder with a missing file");
+            if (!LooseFiles.Explain(pkg, manifest, LooseFiles.Problems(pkg, manifest, false, null)).Contains("game/maps/7.dds"))
+                throw new Exception("A missing file was not named.");
+            if (!LooseFiles.Explain(new string('x', 250), manifest, new List<string> { "game/maps/7.dds" }).Contains("such long folder names"))
+                throw new Exception("No advice for a path that is too long.");
+            if (Directory.Exists(refused) || Directory.GetDirectories(root, "BW-partial-*").Length != stages)
+                throw new Exception("An incomplete download was not refused before writing.");
+            log.Add("PASS folder: missing and wrong-sized files refused before writing, changed contents refused, each file named");
+        }
+
         // Deflated entries plus duplicate paths stored once (DEDUPE): copies recreated and verified, tampering still caught.
         private static void RunDedupeSelfTest(string root, List<string> log)
         {
@@ -1779,7 +1952,7 @@ namespace RemasterSetup
 
         internal static int RunSelfTest(string tempRoot)
         {
-            NexusParts.Testing = true;
+            PinnedLists.Testing = true;
             string root = Path.GetFullPath(tempRoot);
             Directory.CreateDirectory(root);
             string reportPath = Path.Combine(root, "setup-self-test.txt");
@@ -2122,6 +2295,7 @@ namespace RemasterSetup
                 log.Add("PASS refused a non-empty install folder and preserved unrelated files");
                 RunDedupeSelfTest(root, log);
                 RunSevenZipSelfTest(root, log);
+                RunLooseFilesSelfTest(root, log);
 
                 File.WriteAllLines(reportPath, log, new UTF8Encoding(false));
                 return 0;
@@ -2381,7 +2555,7 @@ namespace RemasterSetup
                 {
                     TabIndex = 7,
                     Text = "&Check my files",
-                    AccessibleName = "Check the downloads and the original game without installing",
+                    AccessibleName = "Check the download and the original game without installing",
                     Location = new Point(16, 212 + shift),
                     Size = new Size(130, 30)
                 };
@@ -2438,7 +2612,7 @@ namespace RemasterSetup
         {
             string gameDir = InstallerFolders.Read(_gameBox.Text), message = null;
             foreach (Control c in Controls) if (c is Button || c is TextBox || c is CheckBox) c.Enabled = false;
-            _status.Text = "Checking the downloads and your Black & White files ...";
+            _status.Text = "Checking the download and your Black & White files ...";
             _progress.Value = 0;
             bool good = false;
             try
@@ -2489,7 +2663,9 @@ namespace RemasterSetup
                 _progress.Value = 100;
                 _installing = false;
                 _status.Text = "Installation complete!";
-                MessageBox.Show("Installation complete! Launch via Play Black & White.exe.", InstallerCore.ProductTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                bool spare = Directory.Exists(Path.Combine(sourceDir, LooseFiles.Folder)) && !dest.StartsWith(sourceDir, StringComparison.OrdinalIgnoreCase);
+                MessageBox.Show("Installation complete! Launch via Play Black & White.exe." +
+                    (spare ? "\n\nTo free disk space you can now delete the download and the folder you extracted it to." : ""), InstallerCore.ProductTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 Close();
             }
             catch (GameFilesException ex)
@@ -2563,6 +2739,12 @@ namespace RemasterSetup
             }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            try { PinnedLists.Check(AppDomain.CurrentDomain.BaseDirectory); }
+            catch (Exception e)
+            {
+                MessageBox.Show(e.Message, InstallerCore.ProductTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return 1;
+            }
             Application.Run(new SetupForm());
             return 0;
         }

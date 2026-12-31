@@ -12,6 +12,8 @@ import stat
 import zipfile
 
 
+DOWNLOAD = "BW-RTX-Remaster.zip"  # The one public file: Setup at the top, the remaster's files under FOLDER.
+FOLDER = "Files/"
 MAX_LIMIT = 20_000_000_000
 DEFAULT_LIMIT = 19_900_000_000
 _CHUNK = 2 * 1024 * 1024
